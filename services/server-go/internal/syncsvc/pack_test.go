@@ -63,7 +63,7 @@ func (l fixedLimits) Effective(*domain.Tenant) domain.TenantLimits {
 
 // packHarness is a harness whose service has DocStore support and packs
 // configured with a temporary spool directory.
-func packHarness(t *testing.T, mutate ...func(*PackOptions)) (*harness, PackOptions) {
+func packHarness(t testing.TB, mutate ...func(*PackOptions)) (*harness, PackOptions) {
 	t.Helper()
 	h := newHarness(t)
 	h.svc.d.Store = docFakeStore{fakeStore: h.store, docs: meta.NewMemory()}

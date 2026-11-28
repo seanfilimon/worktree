@@ -42,7 +42,7 @@ var (
 
 // harness runs a Service behind a real gRPC server over bufconn.
 type harness struct {
-	t       *testing.T
+	t       testing.TB
 	svc     *Service
 	store   *fakeStore
 	objects *objstore.DiskStore
@@ -55,7 +55,7 @@ type harness struct {
 	client  syncpb.SyncServiceClient
 }
 
-func newHarness(t *testing.T) *harness {
+func newHarness(t testing.TB) *harness {
 	t.Helper()
 	h := &harness{
 		t:       t,
