@@ -59,7 +59,7 @@ const maxMissingReported = 5
 // operation_id idempotency; force pushes pass step 6 when allowed
 // (checkForcePush), owners may bypass branch protection in steps 3 and 7
 // (bypassProtection), and afterPush records the server reflog.
-func (s *Service) pushOnce(ctx context.Context, req *syncpb.PushRequest) (*syncpb.PushResponse, error) {
+func (s *Service) pushOnce(ctx context.Context, req *syncpb.PushRequest, op *pushOpRef) (*syncpb.PushResponse, error) {
 	p, err := requireAuth(ctx)
 	if err != nil {
 		return nil, err
@@ -169,29 +169,30 @@ func (s *Service) pushOnce(ctx context.Context, req *syncpb.PushRequest) (*syncp
 		}
 	}
 
-	// 8. Persist snapshots, then move the tip.
+	// 8. Persist the snapshots, move the tip and record the push.
 	now := s.now()
 	for _, snap := range pl.newSnaps {
 		snap.PushedBy = p.AccountID
 		snap.PushedAt = now
 	}
-	// One metadata transaction for all of them when the store can (a push
-	// of N snapshots otherwise commits, and fsyncs, N times). Any refusal
-	// falls back to one at a time, which reports the exact conflict.
-	batched := false
-	if bs, ok := s.d.Store.(snapshotBatchStore); ok && len(pl.newSnaps) > 1 {
-		batched = bs.PutSnapshots(ctx, pl.newSnaps) == nil
+	payload := map[string]any{
+		"branch":  branch,
+		"old_tip": serverTip,
+		"new_tip": newTip,
+		"count":   len(pl.newSnaps),
 	}
-	if !batched {
-		for _, snap := range pl.newSnaps {
-			if err := s.putSnapshot(ctx, snap); err != nil {
-				return nil, err
-			}
-		}
+	details := map[string]string{
+		"tree":    t.Name,
+		"branch":  branch,
+		"old_tip": serverTip,
+		"new_tip": newTip,
+		"count":   fmt.Sprint(len(pl.newSnaps)),
 	}
-	if err := s.d.Store.CompareAndSwapBranchTip(ctx, t.ID, branch, serverTip, newTip); err != nil {
-		if !errors.Is(err, domain.ErrConflict) {
-			return nil, s.toStatus(ctx, err, "update branch")
+	annotatePush(st, payload, details) // v0.8 (§16.10)
+	c := &pushCommit{p: p, t: t, branch: branch, oldTip: serverTip, newTip: newTip, snaps: pl.newSnaps, st: st, details: details, op: op}
+	if err := s.commitPush(ctx, c); err != nil {
+		if !errors.Is(err, errTipMoved) {
+			return nil, err
 		}
 		current, terr := s.branchTip(ctx, t.ID, branch)
 		if terr != nil {
@@ -209,33 +210,13 @@ func (s *Service) pushOnce(ctx context.Context, req *syncpb.PushRequest) (*syncp
 			s.log.WarnContext(ctx, "push: clearing staged snapshot failed", "tree", t.ID, "branch", branch, "err", err)
 		}
 	}
-	payload := map[string]any{
-		"branch":  branch,
-		"old_tip": serverTip,
-		"new_tip": newTip,
-		"count":   len(pl.newSnaps),
-	}
-	details := map[string]string{
-		"tree":    t.Name,
-		"branch":  branch,
-		"old_tip": serverTip,
-		"new_tip": newTip,
-		"count":   fmt.Sprint(len(pl.newSnaps)),
-	}
-	s.afterPush(ctx, p, t, branch, serverTip, newTip, len(pl.newSnaps), st, payload, details) // v0.8 (§16.10)
+	s.publishForced(p, t, branch, serverTip, newTip, st) // v0.8 (§16.10)
 	s.publish(domain.Event{
 		Type:     domain.EventBranchPushed,
 		TenantID: t.TenantID,
 		TreeID:   t.ID,
 		Actor:    p.Username,
 		Payload:  payload,
-	})
-	s.audit(ctx, p, domain.AuditEvent{
-		TenantID:     t.TenantID,
-		Action:       "branch.push",
-		ResourceType: "branch",
-		ResourceID:   t.ID + "/" + branch,
-		Details:      details,
 	})
 	return &syncpb.PushResponse{Accepted: true, NewTip: snapshotIDToPB(newTip)}, nil
 }

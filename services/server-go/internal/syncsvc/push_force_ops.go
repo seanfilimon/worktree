@@ -88,7 +88,7 @@ type ReflogEntry struct {
 func (s *Service) Push(ctx context.Context, req *syncpb.PushRequest) (*syncpb.PushResponse, error) {
 	opID := req.GetOperationId()
 	if opID == "" {
-		return s.pushOnce(ctx, req)
+		return s.pushOnce(ctx, req, nil)
 	}
 	if err := validOperationID(opID); err != nil {
 		return nil, err
@@ -99,13 +99,16 @@ func (s *Service) Push(ctx context.Context, req *syncpb.PushRequest) (*syncpb.Pu
 	}
 	treeID := req.GetTreeId().GetValue()
 	if treeID == "" {
-		return s.pushOnce(ctx, req) // reports the missing tree id
+		return s.pushOnce(ctx, req, nil) // reports the missing tree id
 	}
 	if resp := s.replayPush(ctx, p, treeID, opID); resp != nil {
 		return resp, nil
 	}
-	resp, err := s.pushOnce(ctx, req)
-	if err == nil && resp != nil {
+	// An accepted push stores its response in the transaction that moves
+	// the branch (commitPush); every other outcome is stored here.
+	op := &pushOpRef{treeID: treeID, opID: opID, branch: req.GetBranchName()}
+	resp, err := s.pushOnce(ctx, req, op)
+	if err == nil && resp != nil && !op.stored {
 		s.storePushOp(ctx, p, treeID, opID, req.GetBranchName(), resp)
 	}
 	return resp, err

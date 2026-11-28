@@ -117,6 +117,8 @@ type Bolt struct {
 	closeOnce sync.Once
 	closeErr  error
 
+	// group coalesces concurrent write transactions (groupcommit.go).
+	group *groupCommitter
 	// policyGen changes after every policy write (see PolicyGeneration).
 	policyGen atomic.Uint64
 }
@@ -157,7 +159,7 @@ func NewBolt(path string) (*Bolt, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("meta: init %s: %w", path, err)
 	}
-	return &Bolt{db: db}, nil
+	return &Bolt{db: db, group: &groupCommitter{db: db}}, nil
 }
 
 // Path returns the database file path.
@@ -181,6 +183,9 @@ func (b *Bolt) view(ctx context.Context, fn func(tx *bolt.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	if sc := b.scope(ctx); sc != nil {
+		return sc.run(fn)
+	}
 	return mapBoltErr(b.db.View(fn))
 }
 
@@ -188,7 +193,10 @@ func (b *Bolt) update(ctx context.Context, fn func(tx *bolt.Tx) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return mapBoltErr(b.db.Update(fn))
+	if sc := b.scope(ctx); sc != nil {
+		return sc.run(fn)
+	}
+	return mapBoltErr(b.group.update(fn))
 }
 
 // ---- encoding helpers -------------------------------------------------

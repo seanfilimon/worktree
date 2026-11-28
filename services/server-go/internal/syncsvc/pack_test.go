@@ -300,16 +300,31 @@ func TestUploadPackResume(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		q, _ := h.client.QueryUpload(ctx, &syncpb.QueryUploadRequest{UploadId: "res-2"})
-		if q.GetOffset() == 100 {
+		// A small upload is not recorded while it runs, so QueryUpload
+		// does not know it yet: watch the spool file.
+		if fi, err := os.Stat(spoolPath(o.SpoolDir, "res-2")); err == nil && fi.Size() == 100 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("server never spooled the first chunk: %+v", q)
+			t.Fatal("server never spooled the first chunk")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	if q, _ := h.client.QueryUpload(ctx, &syncpb.QueryUploadRequest{UploadId: "res-2"}); q.GetFound() {
+		t.Fatalf("a running small upload is recorded: %+v", q)
+	}
 	cancel()
+	// The interruption records it for the resume.
+	for {
+		q, _ := h.client.QueryUpload(ctx, &syncpb.QueryUploadRequest{UploadId: "res-2"})
+		if q.GetFound() && q.GetOffset() == 100 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("interrupted upload was not recorded: %+v", q)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	// The upload stays locked until the handler notices; retry briefly.
 	for {
 		resp, err = h.sendPack(ctx, "res-2", "", pack2, 100, 1<<20)

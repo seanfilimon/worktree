@@ -40,6 +40,12 @@ const (
 	maxUploadIDLen          = 64
 	packSpoolSuffix         = ".pack"
 	maxExternalBasesChecked = 100_000
+	// uploadRecordBytes is the spool size from which a running upload gets
+	// its pack_uploads document. Smaller uploads get one only when they
+	// are interrupted: most pushes are a few kilobytes that arrive in one
+	// message, and a metadata commit to create the document and another to
+	// delete it would cost more than receiving the pack again.
+	uploadRecordBytes = 4 << 20
 )
 
 // PackLimits reports a tenant's effective quotas (implemented by
@@ -247,9 +253,31 @@ func (s *Service) UploadPack(stream grpc.ClientStreamingServer[syncpb.PackChunk,
 		}
 	}
 
-	f, size, resumed, err := s.openSpool(ctx, o, p, id, tree, chunk.GetOffset())
+	// recorded: the upload has a pack_uploads document. keep makes sure of
+	// it when the spool has to stay for a resume.
+	f, size, resumed, recorded, err := s.openSpool(ctx, o, p, id, tree, chunk.GetOffset())
 	if err != nil {
 		return err
+	}
+	keep := func(ctx context.Context) error {
+		if recorded {
+			s.touchUpload(ctx, id)
+			return nil
+		}
+		if err := s.recordUpload(ctx, o, p, id, tree); err != nil {
+			return err
+		}
+		recorded = true
+		return nil
+	}
+	drop := func() {
+		if recorded {
+			s.dropUpload(ctx, o, id)
+			return
+		}
+		if err := os.Remove(spoolPath(o.SpoolDir, id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.log.WarnContext(ctx, "pack upload: remove spool", "upload", id, "err", err)
+		}
 	}
 	closed := false
 	closeFile := func() {
@@ -276,7 +304,7 @@ func (s *Service) UploadPack(stream grpc.ClientStreamingServer[syncpb.PackChunk,
 		}
 		if size+int64(len(data)) > limit {
 			closeFile()
-			s.dropUpload(ctx, o, id)
+			drop()
 			if limit < o.MaxPackSize {
 				return status.Errorf(codes.ResourceExhausted, "quota exceeded: %s", limits.LimitStorage)
 			}
@@ -286,6 +314,11 @@ func (s *Service) UploadPack(stream grpc.ClientStreamingServer[syncpb.PackChunk,
 			return s.toStatus(ctx, err, "spool pack")
 		}
 		size += int64(len(data))
+		if !recorded && size >= uploadRecordBytes {
+			if err := keep(ctx); err != nil {
+				return err
+			}
+		}
 		chunk, err = stream.Recv()
 		if errors.Is(err, io.EOF) {
 			break
@@ -293,27 +326,33 @@ func (s *Service) UploadPack(stream grpc.ClientStreamingServer[syncpb.PackChunk,
 		if err != nil {
 			// The client went away: keep what arrived for a resume.
 			_ = f.Sync()
-			s.touchUpload(context.WithoutCancel(ctx), id)
+			if kerr := keep(context.WithoutCancel(ctx)); kerr != nil {
+				s.log.WarnContext(ctx, "pack upload: recording the interrupted upload failed", "upload", id, "err", kerr)
+			}
 			return err
 		}
 	}
-	if err := f.Sync(); err != nil {
-		return s.toStatus(ctx, err, "spool pack")
-	}
+	// No sync here: the spool is read back and removed below, and it only
+	// has to survive a crash when it is kept for a resume.
 	closeFile()
 
 	resp, err := s.ingestPack(ctx, p, tree, spoolPath(o.SpoolDir, id))
 	switch {
 	case errors.Is(err, errPackTruncated):
-		s.touchUpload(ctx, id)
+		if err := syncSpool(spoolPath(o.SpoolDir, id)); err != nil {
+			return s.toStatus(ctx, err, "spool pack")
+		}
+		if err := keep(ctx); err != nil {
+			return err
+		}
 		return status.Errorf(codes.FailedPrecondition, "pack upload incomplete: %d bytes received; resume at that offset (QueryUpload)", size)
 	case errors.Is(err, errPackCorrupt), errors.Is(err, errPackChecksum):
-		s.dropUpload(ctx, o, id)
+		drop()
 		return invalidf("%v", err)
 	case err != nil:
 		return s.toStatus(ctx, err, "unpack")
 	}
-	s.dropUpload(ctx, o, id)
+	drop()
 	resp.BytesReceived = uint64(size)
 	return stream.SendAndClose(resp)
 }
@@ -336,69 +375,90 @@ func (s *Service) storageRemaining(ctx context.Context, l PackLimits, t *domain.
 	return max(0, quota-used), true, nil
 }
 
+// syncSpool makes the spool file at path durable.
+func syncSpool(path string) error {
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	err = f.Sync()
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	return err
+}
+
+// recordUpload creates the pack_uploads document of a running upload,
+// which makes it resumable (QueryUpload) and subject to the per-account
+// limit and the retention.
+func (s *Service) recordUpload(ctx context.Context, o PackOptions, p *domain.Principal, id string, tree *domain.Tree) error {
+	s.limitUploads(ctx, o, p.AccountID)
+	now := s.now()
+	doc := packUpload{ID: id, AccountID: p.AccountID, CreatedAt: now, UpdatedAt: now}
+	if tree != nil {
+		doc.TreeID = tree.ID
+	}
+	if err := s.d.Store.CreateDoc(ctx, CollPackUploads, id, doc); err != nil {
+		if errors.Is(err, domain.ErrAlreadyExists) {
+			return status.Errorf(codes.Aborted, "upload %s is already in progress", id)
+		}
+		return s.toStatus(ctx, err, "upload")
+	}
+	return nil
+}
+
 // openSpool opens (creating or resuming) the spool file of upload id,
-// positioned at offset. resumed reports a continued upload.
-func (s *Service) openSpool(ctx context.Context, o PackOptions, p *domain.Principal, id string, tree *domain.Tree, offset uint64) (*os.File, int64, bool, error) {
+// positioned at offset. resumed reports a continued upload. A new upload
+// has no pack_uploads document yet (see uploadRecordBytes).
+func (s *Service) openSpool(ctx context.Context, o PackOptions, p *domain.Principal, id string, tree *domain.Tree, offset uint64) (f *os.File, size int64, resumed, recorded bool, err error) {
 	if err := os.MkdirAll(o.SpoolDir, 0o750); err != nil {
-		return nil, 0, false, s.toStatus(ctx, err, "spool directory")
+		return nil, 0, false, false, s.toStatus(ctx, err, "spool directory")
 	}
 	path := spoolPath(o.SpoolDir, id)
-	now := s.now()
 	var doc packUpload
-	err := s.d.Store.GetDoc(ctx, CollPackUploads, id, &doc)
+	err = s.d.Store.GetDoc(ctx, CollPackUploads, id, &doc)
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
 		if offset != 0 {
-			return nil, 0, false, status.Errorf(codes.FailedPrecondition, "unknown upload %s: start at offset 0", id)
+			return nil, 0, false, false, status.Errorf(codes.FailedPrecondition, "unknown upload %s: start at offset 0", id)
 		}
-		s.limitUploads(ctx, o, p.AccountID)
-		doc = packUpload{ID: id, AccountID: p.AccountID, CreatedAt: now, UpdatedAt: now}
-		if tree != nil {
-			doc.TreeID = tree.ID
-		}
-		if err := s.d.Store.CreateDoc(ctx, CollPackUploads, id, doc); err != nil {
-			if errors.Is(err, domain.ErrAlreadyExists) {
-				return nil, 0, false, status.Errorf(codes.Aborted, "upload %s is already in progress", id)
-			}
-			return nil, 0, false, s.toStatus(ctx, err, "upload")
-		}
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+		f, err = os.OpenFile(path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
 		if err != nil {
-			return nil, 0, false, s.toStatus(ctx, err, "spool pack")
+			return nil, 0, false, false, s.toStatus(ctx, err, "spool pack")
 		}
-		return f, 0, false, nil
+		return f, 0, false, false, nil
 	case err != nil:
-		return nil, 0, false, s.toStatus(ctx, err, "upload")
+		return nil, 0, false, false, s.toStatus(ctx, err, "upload")
 	}
 	if doc.AccountID != p.AccountID {
-		return nil, 0, false, status.Errorf(codes.PermissionDenied, "upload %s belongs to another account", id)
+		return nil, 0, false, false, status.Errorf(codes.PermissionDenied, "upload %s belongs to another account", id)
 	}
 	if tree != nil && doc.TreeID != "" && doc.TreeID != tree.ID {
-		return nil, 0, false, invalidf("upload %s was started for another tree", id)
+		return nil, 0, false, false, invalidf("upload %s was started for another tree", id)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o640)
+	f, err = os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o640)
 	if err != nil {
-		return nil, 0, false, s.toStatus(ctx, err, "spool pack")
+		return nil, 0, false, false, s.toStatus(ctx, err, "spool pack")
 	}
 	fi, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return nil, 0, false, s.toStatus(ctx, err, "spool pack")
+		return nil, 0, false, false, s.toStatus(ctx, err, "spool pack")
 	}
 	if offset > uint64(fi.Size()) {
 		_ = f.Close()
-		return nil, 0, false, status.Errorf(codes.FailedPrecondition, "offset %d is beyond the %d bytes received for upload %s", offset, fi.Size(), id)
+		return nil, 0, false, false, status.Errorf(codes.FailedPrecondition, "offset %d is beyond the %d bytes received for upload %s", offset, fi.Size(), id)
 	}
 	if err := f.Truncate(int64(offset)); err != nil {
 		_ = f.Close()
-		return nil, 0, false, s.toStatus(ctx, err, "spool pack")
+		return nil, 0, false, false, s.toStatus(ctx, err, "spool pack")
 	}
 	if _, err := f.Seek(int64(offset), io.SeekStart); err != nil {
 		_ = f.Close()
-		return nil, 0, false, s.toStatus(ctx, err, "spool pack")
+		return nil, 0, false, false, s.toStatus(ctx, err, "spool pack")
 	}
 	s.touchUpload(ctx, id)
-	return f, int64(offset), offset > 0, nil
+	return f, int64(offset), offset > 0, true, nil
 }
 
 // maxUploadsPerAccount bounds the interrupted uploads one account keeps

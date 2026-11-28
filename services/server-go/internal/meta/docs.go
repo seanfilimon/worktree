@@ -219,6 +219,7 @@ func (b *Bolt) UpdateDoc(ctx context.Context, coll, key string, fn func(raw []by
 func (b *Bolt) NextSeq(ctx context.Context, name string) (int64, error) {
 	var n uint64
 	err := b.update(ctx, func(tx *bolt.Tx) error {
+		n = 0 // the function may run again after a rollback
 		bk, err := tx.CreateBucketIfNotExists(bktDocSeq)
 		if err != nil {
 			return err
