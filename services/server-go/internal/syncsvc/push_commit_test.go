@@ -19,7 +19,7 @@ import (
 // boltPushFixture is a Service on the production metadata store (bbolt)
 // with the real audit log, so a push runs its single-transaction commit.
 type boltPushFixture struct {
-	t       *testing.T
+	t       testing.TB
 	ctx     context.Context
 	store   *meta.Bolt
 	objects *objstore.DiskStore
@@ -28,7 +28,7 @@ type boltPushFixture struct {
 	dave    *domain.Principal
 }
 
-func newBoltPushFixture(t *testing.T) *boltPushFixture {
+func newBoltPushFixture(t testing.TB) *boltPushFixture {
 	t.Helper()
 	ctx := context.Background()
 	store, err := meta.NewBolt(filepath.Join(t.TempDir(), "meta.db"))

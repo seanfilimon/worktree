@@ -365,6 +365,10 @@ type reachability struct {
 	denied int
 }
 
+// reachablePage is the number of snapshots reachable reads from a tip
+// before it looks further back (see the loop in reachable).
+const reachablePage = 32
+
 // reachable walks the snapshots reachable from every branch tip and tag of
 // t (newest first) and records which of the wanted objects they reference:
 // manifests, entry blobs, chunk lists and their chunks. Entry objects count
@@ -506,27 +510,37 @@ func (s *Service) reachable(ctx context.Context, t *domain.Tree, p *domain.Princ
 		if _, done := seenSnap[tip]; done {
 			continue
 		}
-		log, err := s.d.History.Log(ctx, tip, 0)
-		if err != nil {
-			if errors.Is(err, domain.ErrNotFound) {
-				continue
-			}
-			return nil, err
-		}
-		for i := range log {
-			snap := &log[i]
-			if _, done := seenSnap[snap.ID]; done {
-				continue
-			}
-			seenSnap[snap.ID] = struct{}{}
-			if snap.TreeID != t.ID {
-				continue
-			}
-			if err := visit(snap.ManifestHash); err != nil {
+		// The wanted objects are nearly always in the newest snapshots, so
+		// the history is read a page at a time, each four times as long as
+		// the last: a fetch of recent work reads a few dozen snapshot
+		// records instead of the whole history, and a walk to the root
+		// reads about a third more than one pass would.
+		for limit := reachablePage; ; limit *= 4 {
+			log, err := s.d.History.Log(ctx, tip, limit)
+			if err != nil {
+				if errors.Is(err, domain.ErrNotFound) {
+					break
+				}
 				return nil, err
 			}
-			if len(pending) == 0 {
-				return r, nil
+			for i := range log {
+				snap := &log[i]
+				if _, done := seenSnap[snap.ID]; done {
+					continue
+				}
+				seenSnap[snap.ID] = struct{}{}
+				if snap.TreeID != t.ID {
+					continue
+				}
+				if err := visit(snap.ManifestHash); err != nil {
+					return nil, err
+				}
+				if len(pending) == 0 {
+					return r, nil
+				}
+			}
+			if len(log) < limit {
+				break
 			}
 		}
 	}
