@@ -4,7 +4,11 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"runtime"
+	"slices"
 	"sort"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/proto"
@@ -75,7 +79,7 @@ func fileTrigrams(data []byte, scratch []uint64) []trigram {
 	for _, t := range out {
 		scratch[t>>6] = 0
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
+	slices.Sort(out)
 	return out
 }
 
@@ -115,63 +119,108 @@ func (ix *Index) readManifest(ctx context.Context, h hash.Hash) (*syncpb.Manifes
 	return &m, nil
 }
 
+// buildWindow is how many files buildSegment analyses at a time: enough to
+// keep every worker busy, small enough that the per-file results waiting
+// to be merged stay a few megabytes.
+const buildWindow = 256
+
+// buildWorkers caps the goroutines analysing files. Each one holds a 2 MiB
+// trigram set, and past a handful the merge is the limit.
+const buildWorkers = 8
+
+// fileResult is what a worker found out about one manifest entry.
+type fileResult struct {
+	hash     hash.Hash
+	data     []byte
+	reused   bool
+	large    bool
+	binary   bool
+	trigrams []trigram
+	syms     []Symbol
+	err      error
+}
+
 // buildSegment indexes the files of manifest m and returns the encoded
 // segment. Blobs found in reuse are not read from the object store.
+//
+// Reading a blob, extracting its trigrams and finding its symbols depend
+// on that file alone, so several files are analysed at once; the results
+// are merged in path order, which makes the segment independent of how the
+// work was scheduled.
 func (ix *Index) buildSegment(ctx context.Context, m *syncpb.ManifestRecord, reuse *reuseSet) ([]byte, error) {
 	start := time.Now()
 	in := &segInput{postings: map[trigram][]uint32{}}
 	entries := append([]*syncpb.ManifestEntry(nil), m.GetEntries()...)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].GetPath() < entries[j].GetPath() })
-	var scratch []uint64
+
+	// Entries that can be decided from the manifest alone are settled
+	// here; the rest are analysed below.
+	todo := entries[:0:0]
 	for _, e := range entries {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		switch {
 		case e.GetChunked():
 			in.stats.SkippedChunked++
-			continue
 		case e.GetSize() > MaxFileSize:
 			in.stats.SkippedLarge++
-			continue
+		default:
+			todo = append(todo, e)
 		}
-		h, err := content.EntryHash(e)
-		if err != nil {
+	}
+
+	workers := min(buildWorkers, runtime.GOMAXPROCS(0), max(1, len(todo)/16))
+	scratch := make([][]uint64, workers)
+	results := make([]fileResult, min(buildWindow, len(todo)))
+	for lo := 0; lo < len(todo); lo += buildWindow {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if reuse.binary[h] {
-			in.binary = append(in.binary, skipEntry{path: e.GetPath(), hash: h})
-			in.stats.SkippedBinary++
-			continue
+		win := todo[lo:min(lo+buildWindow, len(todo))]
+		res := results[:len(win)]
+		var next atomic.Int64
+		var wg sync.WaitGroup
+		for w := range min(workers, len(win)) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					i := int(next.Add(1)) - 1
+					if i >= len(win) {
+						return
+					}
+					if scratch[w] == nil {
+						scratch[w] = make([]uint64, 1<<24/64)
+					}
+					res[i] = ix.analyse(ctx, win[i], reuse, scratch[w])
+				}
+			}()
 		}
-		data, ok := reuse.text[h]
-		if ok {
-			in.stats.Reused++
-		} else {
-			if data, err = ix.d.Objects.Get(ctx, h); err != nil {
-				return nil, fmt.Errorf("codesearch: blob of %s: %v", e.GetPath(), err)
-			}
-			if len(data) > MaxFileSize {
+		wg.Wait()
+		for i, e := range win {
+			r := &res[i]
+			switch {
+			case r.err != nil:
+				return nil, r.err
+			case r.large:
 				in.stats.SkippedLarge++
 				continue
-			}
-			if isBinary(data) {
-				in.binary = append(in.binary, skipEntry{path: e.GetPath(), hash: h})
+			case r.binary:
+				in.binary = append(in.binary, skipEntry{path: e.GetPath(), hash: r.hash})
 				in.stats.SkippedBinary++
 				continue
 			}
-		}
-		if scratch == nil {
-			scratch = make([]uint64, 1<<24/64)
-		}
-		id := uint32(len(in.docs))
-		in.docs = append(in.docs, segDoc{path: e.GetPath(), hash: h, content: data})
-		in.stats.Bytes += int64(len(data))
-		for _, t := range fileTrigrams(data, scratch) {
-			in.postings[t] = append(in.postings[t], id)
-		}
-		for _, s := range ExtractSymbols(e.GetPath(), data) {
-			in.syms = append(in.syms, symbol{Name: s.Name, Kind: s.Kind, Line: s.Line, Container: s.Container, Signature: s.Signature, doc: id})
+			if r.reused {
+				in.stats.Reused++
+			}
+			id := uint32(len(in.docs))
+			in.docs = append(in.docs, segDoc{path: e.GetPath(), hash: r.hash, content: r.data})
+			in.stats.Bytes += int64(len(r.data))
+			for _, t := range r.trigrams {
+				in.postings[t] = append(in.postings[t], id)
+			}
+			for _, s := range r.syms {
+				in.syms = append(in.syms, symbol{Name: s.Name, Kind: s.Kind, Line: s.Line, Container: s.Container, Signature: s.Signature, doc: id})
+			}
+			*r = fileResult{}
 		}
 	}
 	in.stats.Files = len(in.docs)
@@ -180,6 +229,38 @@ func (ix *Index) buildSegment(ctx context.Context, m *syncpb.ManifestRecord, reu
 	in.stats.BuiltAt = time.Now().UTC()
 	in.stats.BuildMS = time.Since(start).Milliseconds()
 	return encodeSegment(in)
+}
+
+// analyse reads one file (unless reuse has it) and extracts what the
+// segment stores about it. scratch is the caller's trigram set (see
+// fileTrigrams).
+func (ix *Index) analyse(ctx context.Context, e *syncpb.ManifestEntry, reuse *reuseSet, scratch []uint64) (r fileResult) {
+	if r.hash, r.err = content.EntryHash(e); r.err != nil {
+		return r
+	}
+	if reuse.binary[r.hash] {
+		r.binary = true
+		return r
+	}
+	if r.data, r.reused = reuse.text[r.hash]; !r.reused {
+		data, err := ix.d.Objects.Get(ctx, r.hash)
+		if err != nil {
+			r.err = fmt.Errorf("codesearch: blob of %s: %v", e.GetPath(), err)
+			return r
+		}
+		if len(data) > MaxFileSize {
+			r.large = true
+			return r
+		}
+		if isBinary(data) {
+			r.binary = true
+			return r
+		}
+		r.data = data
+	}
+	r.trigrams = fileTrigrams(r.data, scratch)
+	r.syms = ExtractSymbols(e.GetPath(), r.data)
+	return r
 }
 
 // candidates returns the ids (ascending, i.e. in path order) of the docs
