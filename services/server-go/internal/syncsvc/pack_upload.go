@@ -671,10 +671,9 @@ func (s *Service) ingestPack(ctx context.Context, p *domain.Principal, tree *dom
 const packStoreWorkers = 8
 
 // scanPackBases reads the whole pack once (framing, depth and trailer
-// checks, without decoding payloads) and returns the delta bases that are not entries of the pack.
-//
-// It returns the delta bases that are not entries of the pack (external)
-// and the entries that later entries use as their base (internal).
+// checks, without decoding payloads) and returns the delta bases that are
+// not entries of the pack (external) and the entries that later entries
+// use as their base (internal).
 func scanPackBases(path string) (external []hash.Hash, internal map[hash.Hash]struct{}, err error) {
 	f, err := os.Open(path)
 	if err != nil {

@@ -161,11 +161,17 @@ are already compressed, so pack RPCs do not use gRPC gzip.
 - **Spooling and resume**: received bytes are appended to
   `<data>/uploads/<upload_id>.pack`, and a `pack_uploads` document (key:
   upload id; `{id, account_id, tree_id, created_at, updated_at}`) records
-  the upload. A new upload must start at offset 0. A stream for an
-  existing upload (same account; `PermissionDenied` otherwise) may start
+  the upload. The document is written when the spool reaches **4 MiB**
+  or the stream breaks off, whichever comes first — not up front: most
+  uploads are a few kilobytes in one message, and a metadata commit to
+  create the document plus another to delete it cost more than sending
+  such a pack again. A new upload must start at offset 0. A stream for a
+  recorded upload (same account; `PermissionDenied` otherwise) may start
   at any offset up to the bytes kept — the spool is truncated to it — but
   not beyond (`FailedPrecondition`). When a stream breaks off, the prefix
-  stays for a resume.
+  stays for a resume. If the server stops while an upload below 4 MiB is
+  running, that upload is not recorded: `QueryUpload` answers
+  `found = false` and the client sends the pack again from offset 0.
 - **Completion**: at a clean end of stream the pack is checked in one
   pass (framing, depth, trailer, and the external bases collected and
   authorized as above) and then unpacked: every entry is reconstructed,
@@ -191,8 +197,9 @@ are already compressed, so pack RPCs do not use gRPC gzip.
 
 ### `QueryUpload`
 
-Returns `{found, offset}`: the bytes kept for an upload of the caller.
-Uploads of other accounts and unknown ids are `found = false`.
+Returns `{found, offset}`: the bytes kept for a recorded upload of the
+caller. Uploads of other accounts, unknown ids and running uploads that
+are not recorded yet (see *Spooling and resume*) are `found = false`.
 
 ### `DownloadPack`
 

@@ -157,6 +157,22 @@ pure-Go embedded key/value store with serializable transactions. Entities (JSON 
 | `AuditEvent` | time-ordered id | Append-only; no update or delete API. |
 | Access config | (tenant, kind) | Raw documents from `SyncAccessConfig`; stored, not evaluated. |
 
+Writes are grouped two ways, so that the fsyncs ending every bbolt commit are paid as rarely as
+durability allows (`internal/meta/groupcommit.go`):
+
+- **Group commit.** Write operations that arrive while a commit is in flight run together in the
+  next transaction; an idle store commits immediately, nothing waits on a timer. If one of them
+  fails, the transaction is rolled back, that operation gets its error, and the others are run
+  again without it — so the function of a write transaction may run more than once.
+- **`Bolt.Atomic`.** A caller runs several store operations in one transaction by passing down
+  the context `Atomic` hands it. An accepted push uses it for its snapshot records, the branch
+  move, the reflog entry, the audit records and the idempotency record: one commit, and no crash
+  window between the branch move and its records. Code inside `Atomic` holds the store's only
+  write lock and must do nothing but store operations.
+
+`worktree_meta_writes_total` and `worktree_meta_write_transactions_total` on `/metrics` show the
+effect.
+
 `meta.NewHistory` walks snapshot ancestry for fast-forward checks (`IsAncestor`), logs (`Log`) and
 pull computation (`Missing`).
 
