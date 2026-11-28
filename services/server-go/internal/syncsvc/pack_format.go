@@ -387,8 +387,27 @@ type packObject struct {
 	Kind uint8
 	Base *hash.Hash
 	Data []byte
-	Err  error
+	// Frame is the entry's zstd payload when it is a zstd frame of Data
+	// (a whole entry sent compressed), else nil.
+	Frame []byte
+	// Unverified is set when Data has not been checked against Hash yet
+	// (packReader.deferVerify): the consumer must call verify.
+	Unverified bool
+	Err        error
 }
+
+// verify checks the content of an Unverified object against its hash.
+func (o *packObject) verify() error {
+	if o.Unverified {
+		if hash.Sum(o.Data) != o.Hash {
+			return errHashMismatch
+		}
+		o.Unverified = false
+	}
+	return nil
+}
+
+var errHashMismatch = errors.New("content does not match its hash")
 
 // packReader reads a pack, verifying object hashes, the delta depth and
 // (after the end marker) the trailer.
@@ -402,6 +421,10 @@ type packReader struct {
 	// entries come back with Hash, Kind and Base only. Framing, sizes,
 	// delta depth and the trailer are still checked.
 	framingOnly bool
+	// deferVerify leaves checking each object's content against its hash
+	// to the consumer (packObject.verify), so that several objects can be
+	// hashed at once. Sizes are still checked here.
+	deferVerify bool
 }
 
 func packReadErr(err error) error {
@@ -567,10 +590,14 @@ func (pr *packReader) next(lookup func(hash.Hash) ([]byte, bool)) (*packObject, 
 	switch {
 	case uint64(len(data)) != size:
 		obj.Err = errors.New("object size mismatch")
-	case hash.Sum(data) != obj.Hash:
-		obj.Err = errors.New("content does not match its hash")
+	case !pr.deferVerify && hash.Sum(data) != obj.Hash:
+		obj.Err = errHashMismatch
 	default:
 		obj.Data = data
+		obj.Unverified = pr.deferVerify
+		if obj.Base == nil && codec == packCodecZstd {
+			obj.Frame = payload
+		}
 	}
 	return obj, nil
 }

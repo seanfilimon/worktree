@@ -94,9 +94,10 @@ var GRPCEncoding = NewCounter("worktree_grpc_encoding_total",
 
 // All lists every counter in rendering order.
 func All() []*Counter {
-	return append([]*Counter{SyncPushes, SyncPulls, AuthzDecisions, MRMerges, GCRuns, GCDeletedObjects, RateLimited,
+	all := append([]*Counter{SyncPushes, SyncPulls, AuthzDecisions, MRMerges, GCRuns, GCDeletedObjects, RateLimited,
 		GRPCEncoding}, // hardening (§15.10)
 		packCounters()...) // pack-delta (§16.1)
+	return append(all, metaCounters()...)
 }
 
 // CountMerges counts EventMRMerged events from bus until the returned

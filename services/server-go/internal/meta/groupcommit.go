@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 
 	bolt "go.etcd.io/bbolt"
+
+	"github.com/seanfilimon/worktree/services/server-go/internal/opsmetrics"
 )
 
 // Group commit and caller-scoped transactions.
@@ -58,6 +60,7 @@ type groupCommitter struct {
 // update runs fn in a write transaction, possibly shared with other
 // callers, and returns once that transaction is committed (or fn failed).
 func (g *groupCommitter) update(fn func(tx *bolt.Tx) error) error {
+	opsmetrics.MetaWrites.Inc("")
 	c := &groupCall{fn: fn, done: make(chan error, 1)}
 	g.mu.Lock()
 	g.queue = append(g.queue, c)
@@ -78,10 +81,15 @@ func (g *groupCommitter) update(fn func(tx *bolt.Tx) error) error {
 	}
 	err := <-c.done
 	if errors.Is(err, errRunAlone) {
-		g.commits.Add(1)
+		g.started()
 		return g.db.Update(fn)
 	}
 	return err
+}
+
+func (g *groupCommitter) started() {
+	g.commits.Add(1)
+	opsmetrics.MetaWriteTransactions.Inc("")
 }
 
 // drainOnce commits the next batch of queued writers and reports whether
@@ -116,7 +124,7 @@ func (g *groupCommitter) drainOnce() bool {
 func (g *groupCommitter) commit(batch []*groupCall) {
 	for len(batch) > 0 {
 		failed, panicked := -1, false
-		g.commits.Add(1)
+		g.started()
 		err := g.db.Update(func(tx *bolt.Tx) error {
 			for i, c := range batch {
 				if err := callTx(c.fn, tx, &panicked); err != nil {

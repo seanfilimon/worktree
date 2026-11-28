@@ -521,7 +521,7 @@ func (s *Service) dropUpload(ctx context.Context, o PackOptions, id string) {
 // lie outside the pack; those must be objects of tree the caller may read
 // (reachable). The second pass reconstructs, verifies and stores.
 func (s *Service) ingestPack(ctx context.Context, p *domain.Principal, tree *domain.Tree, path string) (*syncpb.UploadPackResponse, error) {
-	external, err := scanPackBases(path)
+	external, usedAsBase, err := scanPackBases(path)
 	if err != nil {
 		return nil, err
 	}
@@ -548,9 +548,13 @@ func (s *Service) ingestPack(ctx context.Context, p *domain.Principal, tree *dom
 	if err != nil {
 		return nil, err
 	}
-	// Objects are reconstructed in pack order and stored by a few workers
-	// in parallel (storing is dominated by file-system latency). Objects
-	// queued but not stored yet serve as delta bases from memory.
+	// Objects are reconstructed in pack order, then verified against
+	// their hashes and stored by a few workers in parallel (hashing is the
+	// largest CPU cost of ingestion, storing is file-system latency).
+	// Objects queued but not stored yet serve as delta bases from memory,
+	// so an entry that a later one builds on is verified here, before it
+	// is offered as a base.
+	pr.deferVerify = true
 	var (
 		mu          sync.Mutex
 		resp        = &syncpb.UploadPackResponse{}
@@ -567,8 +571,14 @@ func (s *Service) ingestPack(ctx context.Context, p *domain.Principal, tree *dom
 		go func() {
 			defer wg.Done()
 			for obj := range jobs {
-				// The pack reader verified obj.Data against obj.Hash.
-				stored, ok, err := s.storeVerified(ctx, obj.Hash, syncpb.ObjectKind(obj.Kind), obj.Data)
+				var stored, ok bool
+				err := obj.verify()
+				if err != nil {
+					s.log.DebugContext(ctx, "pack upload: rejected entry", "hash", obj.Hash.Hex(), "err", err)
+					err = nil
+				} else {
+					stored, ok, err = s.storeVerifiedFrame(ctx, obj.Hash, syncpb.ObjectKind(obj.Kind), obj.Data, obj.Frame)
+				}
 				mu.Lock()
 				delete(pending, obj.Hash)
 				switch {
@@ -621,6 +631,9 @@ func (s *Service) ingestPack(ctx context.Context, p *domain.Principal, tree *dom
 		if obj == nil {
 			break
 		}
+		if _, isBase := usedAsBase[obj.Hash]; isBase && obj.Err == nil {
+			obj.Err = obj.verify()
+		}
 		mu.Lock()
 		failed := storeErr != nil
 		if obj.Err != nil {
@@ -659,37 +672,40 @@ const packStoreWorkers = 8
 
 // scanPackBases reads the whole pack once (framing, depth and trailer
 // checks, without decoding payloads) and returns the delta bases that are not entries of the pack.
-func scanPackBases(path string) ([]hash.Hash, error) {
+//
+// It returns the delta bases that are not entries of the pack (external)
+// and the entries that later entries use as their base (internal).
+func scanPackBases(path string) (external []hash.Hash, internal map[hash.Hash]struct{}, err error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer f.Close()
 	pr, err := newPackReader(f)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Only the bases are needed here: payloads are decoded and object
 	// hashes verified once, by the ingest pass that stores them.
 	pr.framingOnly = true
 	seen := make(map[hash.Hash]struct{})
 	ext := make(map[hash.Hash]struct{})
-	var out []hash.Hash
+	internal = make(map[hash.Hash]struct{})
 	none := func(hash.Hash) ([]byte, bool) { return nil, false }
 	for {
 		obj, err := pr.next(none)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if obj == nil {
-			return out, nil
+			return external, internal, nil
 		}
 		if obj.Base != nil {
-			if _, in := seen[*obj.Base]; !in {
-				if _, dup := ext[*obj.Base]; !dup {
-					ext[*obj.Base] = struct{}{}
-					out = append(out, *obj.Base)
-				}
+			if _, in := seen[*obj.Base]; in {
+				internal[*obj.Base] = struct{}{}
+			} else if _, dup := ext[*obj.Base]; !dup {
+				ext[*obj.Base] = struct{}{}
+				external = append(external, *obj.Base)
 			}
 		}
 		seen[obj.Hash] = struct{}{}

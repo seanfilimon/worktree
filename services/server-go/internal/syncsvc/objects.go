@@ -100,6 +100,13 @@ func (s *Service) storeObject(ctx context.Context, obj *syncpb.ObjectData) (stor
 // has checked against h (and the size limit). Same results as storeObject.
 // The caller must objstore.Flush before acknowledging the object.
 func (s *Service) storeVerified(ctx context.Context, h hash.Hash, kind syncpb.ObjectKind, data []byte) (stored, ok bool, err error) {
+	return s.storeVerifiedFrame(ctx, h, kind, data, nil)
+}
+
+// storeVerifiedFrame is storeVerified for a caller that received the
+// object as the zstd frame `frame` (nil when it did not): the store may
+// keep that frame instead of compressing the content again.
+func (s *Service) storeVerifiedFrame(ctx context.Context, h hash.Hash, kind syncpb.ObjectKind, data, frame []byte) (stored, ok bool, err error) {
 	switch kind {
 	case syncpb.ObjectKind_OBJECT_KIND_MANIFEST:
 		m, err := decodeManifest(data)
@@ -126,7 +133,7 @@ func (s *Service) storeVerified(ctx context.Context, h hash.Hash, kind syncpb.Ob
 	// One existence check and no second hash (the store's own Put would
 	// re-hash and re-check). Durability is completed by the caller's
 	// objstore.Flush before it replies.
-	stored, err = objstore.PutDeferred(ctx, s.d.Objects, h, data)
+	stored, err = objstore.PutDeferredFrame(ctx, s.d.Objects, h, data, frame)
 	if err != nil {
 		if errors.Is(err, objstore.ErrHashMismatch) {
 			return false, false, nil

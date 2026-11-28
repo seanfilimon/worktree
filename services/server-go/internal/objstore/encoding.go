@@ -91,6 +91,25 @@ func EncodeObject(content []byte, compress bool) ([]byte, error) {
 	return out, nil
 }
 
+// encodeWithFrame is EncodeObject for a caller that holds frame, a zstd
+// frame of content (or nil). The frame becomes the stored form when
+// EncodeObject would have compressed the content and the frame meets the
+// same bar (at least 10 % smaller, unless compression is mandatory);
+// otherwise the content is encoded as usual.
+func encodeWithFrame(content, frame []byte, compress bool) ([]byte, error) {
+	must := hasMagic(content)
+	if frame == nil || (!must && (!compress || len(content) < CompressMinSize)) {
+		return EncodeObject(content, compress)
+	}
+	n := int64(len(CompressedMagic) + len(frame))
+	if !must && n*10 > int64(len(content))*9 {
+		return EncodeObject(content, compress)
+	}
+	out := make([]byte, 0, n)
+	out = append(out, CompressedMagic[:]...)
+	return append(out, frame...), nil
+}
+
 // DecodeObject returns the content of a stored object file: the zstd frame
 // after a "WTZ1" prefix decompressed, anything else unchanged. Prefer
 // DiskStore.Get, which also accepts legacy raw objects whose content

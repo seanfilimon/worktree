@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seanfilimon/worktree/services/server-go/internal/hash"
@@ -48,6 +49,10 @@ type DiskStore struct {
 	// flushMu serializes Flush, so that a flush never returns while an
 	// earlier one is still syncing directories it took over.
 	flushMu sync.Mutex
+
+	// fanoutMade[b] is set once this process created (or found) the
+	// fan-out directory of hashes starting with byte b (see createTemp).
+	fanoutMade [256]atomic.Bool
 }
 
 // Options configure a DiskStore.
@@ -175,6 +180,11 @@ func (s *DiskStore) Flush(ctx context.Context) error {
 // before it becomes visible; only the directory entry and the drive-cache
 // flush are deferred, so many objects share one of each.
 func (s *DiskStore) PutDeferred(ctx context.Context, h hash.Hash, data []byte) (bool, error) {
+	return s.PutDeferredFrame(ctx, h, data, nil)
+}
+
+// PutDeferredFrame implements FramePutter.
+func (s *DiskStore) PutDeferredFrame(ctx context.Context, h hash.Hash, data, frame []byte) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -186,19 +196,15 @@ func (s *DiskStore) PutDeferred(ctx context.Context, h hash.Hash, data []byte) (
 	}
 
 	// The hash covers the content; the file holds its stored encoding.
-	stored, err := EncodeObject(data, s.compress)
+	stored, err := encodeWithFrame(data, frame, s.compress)
 	if err != nil {
 		return false, err
 	}
 
 	fanout := s.fanoutDir(h)
-	if err := os.MkdirAll(fanout, 0o755); err != nil {
-		return false, fmt.Errorf("objstore: mkdir fanout dir: %w", err)
-	}
-
-	tmp, err := os.CreateTemp(fanout, "tmp-*")
+	tmp, err := s.createTemp(h, fanout)
 	if err != nil {
-		return false, fmt.Errorf("objstore: create temp file: %w", err)
+		return false, err
 	}
 	tmpPath := tmp.Name()
 	// On any path where the temp file was not renamed into place, ensure
@@ -232,6 +238,33 @@ func (s *DiskStore) PutDeferred(ctx context.Context, h hash.Hash, data []byte) (
 		s.dirtyMu.Unlock()
 	}
 	return renamed, err
+}
+
+// createTemp creates a temporary file in the fan-out directory of h,
+// creating the directory when needed. A fan-out directory is created at
+// most once per process: asking the file system about it for every object
+// (MkdirAll stats it) was a seventh of the time of storing a pack. If
+// something removed the directory since, it is created again.
+func (s *DiskStore) createTemp(h hash.Hash, fanout string) (*os.File, error) {
+	made := &s.fanoutMade[h[0]]
+	if made.Load() {
+		tmp, err := os.CreateTemp(fanout, "tmp-*")
+		if err == nil {
+			return tmp, nil
+		}
+		if !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("objstore: create temp file: %w", err)
+		}
+	}
+	if err := os.MkdirAll(fanout, 0o755); err != nil {
+		return nil, fmt.Errorf("objstore: mkdir fanout dir: %w", err)
+	}
+	made.Store(true)
+	tmp, err := os.CreateTemp(fanout, "tmp-*")
+	if err != nil {
+		return nil, fmt.Errorf("objstore: create temp file: %w", err)
+	}
+	return tmp, nil
 }
 
 // install renames tmpPath onto final. It reports whether the rename

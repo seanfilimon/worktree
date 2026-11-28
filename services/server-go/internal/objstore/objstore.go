@@ -90,6 +90,27 @@ func PutDeferred(ctx context.Context, s Store, h hash.Hash, data []byte) (stored
 	return PutVerified(ctx, s, h, data)
 }
 
+// FramePutter is an optional interface implemented by stores that can
+// keep a zstd frame of an object as its stored form, sparing a compression
+// when the caller received the object compressed.
+type FramePutter interface {
+	// PutDeferredFrame is BatchPutter.PutDeferred for a caller that holds
+	// frame, a zstd frame that decodes to exactly data (nil when it has
+	// none). The store may write the frame instead of compressing data
+	// again; it never trusts the frame for anything but that.
+	PutDeferredFrame(ctx context.Context, h hash.Hash, data, frame []byte) (stored bool, err error)
+}
+
+// PutDeferredFrame is [PutDeferred] with a zstd frame of data the caller
+// already holds (see [FramePutter]); stores without that ability ignore
+// the frame.
+func PutDeferredFrame(ctx context.Context, s Store, h hash.Hash, data, frame []byte) (stored bool, err error) {
+	if fp, ok := s.(FramePutter); ok {
+		return fp.PutDeferredFrame(ctx, h, data, frame)
+	}
+	return PutDeferred(ctx, s, h, data)
+}
+
 // Flush completes the durability of objects stored with [PutDeferred].
 func Flush(ctx context.Context, s Store) error {
 	if bp, ok := s.(BatchPutter); ok {
