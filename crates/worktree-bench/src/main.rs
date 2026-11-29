@@ -253,7 +253,11 @@ async fn run(args: &Args, tmp: &Path) -> Result<ExitCode, String> {
             args.iterations,
             args.files,
             args.file_size,
-            if args.changed == 0 { "all".to_string() } else { args.changed.to_string() },
+            if args.changed == 0 {
+                "all (10 in edits and local)".to_string()
+            } else {
+                args.changed.to_string()
+            },
             args.policies
         );
         print!("{}", stats::table(&rows));
