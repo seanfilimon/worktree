@@ -6,6 +6,8 @@ package syncsvc
 import (
 	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -28,6 +30,55 @@ type plannedObject struct {
 	hash hash.Hash
 	kind syncpb.ObjectKind
 	base *hash.Hash
+	// size is the object's size when a manifest states it, else 0.
+	size int64
+}
+
+// Read-ahead of DownloadPack: at most readAheadObjects objects, and about
+// readAheadBytes of them (counting readAheadUnknown for an object of
+// unknown size), are read from the store before they are written.
+const (
+	readAheadObjects = 64
+	readAheadBytes   = 32 << 20
+	readAheadUnknown = 1 << 20
+	readAheadWorkers = 8
+)
+
+// readObjects reads the objects of plan from the store with a few
+// workers and compresses those that will be written whole (no delta base
+// planned), which is most of the handler's CPU time. datas[i], wholes[i]
+// (see packWriter.addCompressed) and errs[i] belong to plan[i].
+func (s *Service) readObjects(ctx context.Context, plan []plannedObject) (datas, wholes [][]byte, errs []error) {
+	datas, wholes, errs = make([][]byte, len(plan)), make([][]byte, len(plan)), make([]error, len(plan))
+	read := func(i int) {
+		datas[i], errs[i] = s.d.Objects.Get(ctx, plan[i].hash)
+		if errs[i] == nil && plan[i].base == nil {
+			wholes[i] = compressWhole(datas[i])
+		}
+	}
+	if len(plan) < 4 {
+		for i := range plan {
+			read(i)
+		}
+		return datas, wholes, errs
+	}
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(readAheadWorkers, len(plan)) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(plan) {
+					return
+				}
+				read(i)
+			}
+		}()
+	}
+	wg.Wait()
+	return datas, wholes, errs
 }
 
 // DownloadPack streams, as a pack of PackChunk messages (at most 4 MiB
@@ -116,29 +167,42 @@ func (s *Service) DownloadPack(req *syncpb.DownloadPackRequest, stream grpc.Serv
 
 	sender := &packChunkSender{send: stream.Send}
 	pw := newPackWriter(sender, true)
-	for _, o := range plan {
-		data, err := s.d.Objects.Get(ctx, o.hash)
-		if errors.Is(err, objstore.ErrNotFound) {
-			continue
+	for lo := 0; lo < len(plan); {
+		// Reading an object is mostly waiting for the file system, so a
+		// window of them is read at once; they are written in plan order.
+		hi, budget := lo, int64(readAheadBytes)
+		for hi < len(plan) && hi-lo < readAheadObjects && (hi == lo || budget > 0) {
+			budget -= max(plan[hi].size, readAheadUnknown)
+			hi++
 		}
-		if err != nil {
-			return s.toStatus(ctx, err, "read object")
-		}
-		var baseData []byte
-		base := o.base
-		if base != nil {
-			// An earlier entry may have been skipped (vanished object):
-			// then only a base the client has is still valid.
-			_, clientHas := have[*base]
-			if !pw.has(*base) && !clientHas {
-				base = nil
-			} else if baseData, err = s.d.Objects.Get(ctx, *base); err != nil {
-				base, baseData = nil, nil
+		win := plan[lo:hi]
+		datas, wholes, errs := s.readObjects(ctx, win)
+		for i, o := range win {
+			data, whole, err := datas[i], wholes[i], errs[i]
+			datas[i], wholes[i] = nil, nil
+			if errors.Is(err, objstore.ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return s.toStatus(ctx, err, "read object")
+			}
+			var baseData []byte
+			base := o.base
+			if base != nil {
+				// An earlier entry may have been skipped (vanished object):
+				// then only a base the client has is still valid.
+				_, clientHas := have[*base]
+				if !pw.has(*base) && !clientHas {
+					base = nil
+				} else if baseData, err = s.d.Objects.Get(ctx, *base); err != nil {
+					base, baseData = nil, nil
+				}
+			}
+			if _, err := pw.addCompressed(o.hash, packObjectKind(o.kind), data, base, baseData, whole); err != nil {
+				return err
 			}
 		}
-		if _, err := pw.add(o.hash, packObjectKind(o.kind), data, base, baseData); err != nil {
-			return err
-		}
+		lo = hi
 	}
 	st, err := pw.finish()
 	if err != nil {
@@ -157,7 +221,7 @@ func (s *Service) planDownload(ctx context.Context, order []hash.Hash, kinds map
 	chunksOf func(hash.Hash) []hash.Hash, deltas bool) []plannedObject {
 	planned := make(map[hash.Hash]struct{}, len(order))
 	var plan []plannedObject
-	push := func(h hash.Hash, base *hash.Hash) {
+	push := func(h hash.Hash, base *hash.Hash, size int64) {
 		if _, dup := planned[h]; dup {
 			return
 		}
@@ -168,7 +232,7 @@ func (s *Service) planDownload(ctx context.Context, order []hash.Hash, kinds map
 			base = nil
 		}
 		planned[h] = struct{}{}
-		plan = append(plan, plannedObject{hash: h, kind: kinds[h], base: base})
+		plan = append(plan, plannedObject{hash: h, kind: kinds[h], base: base, size: size})
 	}
 
 	// path -> object of the most recent manifest, seeded from the client's
@@ -222,12 +286,16 @@ func (s *Service) planDownload(ctx context.Context, order []hash.Hash, kinds map
 						bc := baseChunks[i]
 						cb = &bc
 					}
-					push(c, cb)
+					push(c, cb, 0)
 				}
 			}
-			push(eh, base)
+			size := int64(0)
+			if !e.GetChunked() {
+				size = int64(e.GetSize())
+			}
+			push(eh, base, size)
 		}
-		push(mh, prevManifest)
+		push(mh, prevManifest, 0)
 		for _, e := range m.GetEntries() {
 			pathBase[e.GetPath()] = hash.Hash(e.GetBlobHash().GetValue())
 		}
@@ -235,7 +303,7 @@ func (s *Service) planDownload(ctx context.Context, order []hash.Hash, kinds map
 		prevManifest = &mhc
 	}
 	for _, h := range order {
-		push(h, nil)
+		push(h, nil, 0)
 	}
 	return plan
 }

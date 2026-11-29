@@ -15,6 +15,9 @@ use crate::store::ObjectHash;
 /// Minimum length of an abbreviated snapshot id.
 const MIN_PREFIX_LEN: usize = 4;
 
+/// Cached snapshot records per repository handle; past it the cache starts over.
+const SNAPSHOT_CACHE_MAX: usize = 200_000;
+
 /// One step of a revision suffix: `~N` (N first-parent steps) or `^N`
 /// (the N-th parent, 1-based).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,6 +176,18 @@ impl Repository {
 
     /// Persist a snapshot record (idempotent). Does not move any ref.
     pub fn write_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
+        match self.snapshot_record_file(snapshot)? {
+            Some((path, data)) => fsutil::write_atomic(&path, &data),
+            None => Ok(()),
+        }
+    }
+
+    /// Path and content of the record of `snapshot`; `None` if it is
+    /// already stored.
+    pub(crate) fn snapshot_record_file(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Result<Option<(PathBuf, Vec<u8>)>> {
         if !is_valid_id(&snapshot.id) {
             return Err(SdkError::InvalidArgument(format!(
                 "invalid snapshot id {:?}",
@@ -181,9 +196,11 @@ impl Repository {
         }
         let path = self.snapshot_path(&snapshot.id);
         if path.is_file() {
-            return Ok(());
+            return Ok(None);
         }
-        fsutil::write_json(&path, snapshot)
+        let mut data = serde_json::to_vec_pretty(snapshot)?;
+        data.push(b'\n');
+        Ok(Some((path, data)))
     }
 
     /// All snapshots reachable from `tip`, parents before children.
@@ -277,7 +294,29 @@ impl Repository {
         if !is_valid_id(id) {
             return Ok(None);
         }
-        fsutil::read_json_opt(&self.snapshot_path(id))
+        if let Some(snap) = self.snapshot_cache().get(id) {
+            return Ok(Some(Snapshot::clone(snap)));
+        }
+        let snap: Option<Snapshot> = fsutil::read_json_opt(&self.snapshot_path(id))?;
+        if let Some(snap) = &snap {
+            let mut cache = self.snapshot_cache();
+            if cache.len() >= SNAPSHOT_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(id.to_string(), std::sync::Arc::new(snap.clone()));
+        }
+        Ok(snap)
+    }
+
+    fn snapshot_cache(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, std::sync::Arc<Snapshot>>> {
+        self.snapshots.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Drop cached snapshot records (after snapshot files were deleted).
+    pub(crate) fn forget_snapshots(&self) {
+        self.snapshot_cache().clear();
     }
 
     /// Manifest of an optional tip (empty for `None`).

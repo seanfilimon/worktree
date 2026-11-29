@@ -9,7 +9,7 @@ use worktree_protocol::proto::sync as wire;
 use super::client::RemoteBranch;
 use super::convert::{branch_id, hash_from_wire, snapshot_id, tenant_id, tree_id};
 use super::session::{self, Access, RemoteSession};
-use super::{FetchOptions, FetchReport, PullReport};
+use super::{FetchOptions, FetchReport, PullOptions, PullReport};
 use crate::error::{Result, SdkError};
 use crate::model::{MergeOptions, MergeOutcome, ReflogEntry, Snapshot};
 use crate::repo::{Repository, SparseMatcher};
@@ -22,7 +22,53 @@ pub(crate) async fn fetch(
     opts: FetchOptions,
 ) -> Result<FetchReport> {
     let mut session = session::open(repo, tree, remote, Access::Read).await?;
-    Ok(fetch_with(repo, tree, remote, &mut session, opts).await?.0)
+    Ok(fetch_with(repo, tree, remote, &mut session, opts, false)
+        .await?
+        .0)
+}
+
+/// What one fetch received and has not stored yet. Snapshot records and the
+/// refs that point at them are written together at the end
+/// ([`Incoming::store`]), so that the objects, the records and the refs of
+/// the whole fetch share one flush.
+#[derive(Default)]
+struct Incoming {
+    /// Records in arrival order: parents before children.
+    records: Vec<Snapshot>,
+    ids: HashSet<String>,
+    /// New remote-tracking tips, by branch.
+    remote_tips: Vec<(String, Option<String>)>,
+}
+
+impl Incoming {
+    /// Whether snapshot `id` is stored or about to be.
+    fn knows(&self, repo: &Repository, id: &str) -> bool {
+        self.ids.contains(id) || repo.has_snapshot(id)
+    }
+
+    /// Write the records (a commit point: their objects are durable before
+    /// a record exists), then the remote-tracking refs. With `adopt`, the
+    /// local branches in it are created or moved in the same commit.
+    fn store(
+        &mut self,
+        repo: &Repository,
+        tree: &str,
+        remote: &str,
+        adopt: Option<&[RemoteBranch]>,
+    ) -> Result<()> {
+        let records = std::mem::take(&mut self.records);
+        self.ids.clear();
+        let tips: Vec<(&str, Option<&str>)> = adopt
+            .unwrap_or_default()
+            .iter()
+            .map(|b| (b.name.as_str(), b.tip.as_deref()))
+            .collect();
+        repo.commit_history(tree, &records, &tips)?;
+        for (branch, tip) in self.remote_tips.drain(..) {
+            repo.set_remote_tip(tree, remote, &branch, tip.as_deref())?;
+        }
+        Ok(())
+    }
 }
 
 /// Stubbed-path bookkeeping across the branches of one fetch.
@@ -46,12 +92,16 @@ struct Stubs {
 /// `depth` snapshots; with `opts.deepen` a shallow history is extended by
 /// that many snapshots. Either way the shallow boundary
 /// (`.wt/trees/<tree>/shallow`) and the stubbed path list are updated.
+///
+/// With `adopt` (clone), every server branch also becomes a local branch
+/// with the same tip.
 pub(crate) async fn fetch_with(
     repo: &Repository,
     tree: &str,
     remote: &str,
     session: &mut RemoteSession,
     opts: FetchOptions,
+    adopt: bool,
 ) -> Result<(FetchReport, Vec<RemoteBranch>)> {
     let tree_name = repo.tree(tree)?.name;
     let branches = session.client.list_branches(&session.tree.id).await?;
@@ -70,51 +120,73 @@ pub(crate) async fn fetch_with(
         ..Stubs::default()
     };
 
-    for branch in &branches {
-        let old = repo.remote_tip(&tree_name, remote, &branch.name)?;
-        if old == branch.tip && deepen.is_none() {
-            continue;
-        }
-        if let Some(tip) = branch.tip.as_deref() {
-            let request = match deepen {
-                // Deepen: ask for the newest (local depth + N) snapshots of
-                // the branch; those already stored are skipped.
-                Some(n) => {
-                    let base = [Some(tip), old.as_deref()]
-                        .into_iter()
-                        .flatten()
-                        .find(|id| repo.has_snapshot(id));
-                    let local = match base {
-                        Some(id) => repo.ancestry(id)?.len(),
-                        None => 0,
-                    };
-                    let total = u32::try_from(local).unwrap_or(u32::MAX).saturating_add(n);
-                    Some((None, Some(total)))
-                }
-                None if repo.has_snapshot(tip) => None,
-                None => Some((old.as_deref().filter(|o| repo.has_snapshot(o)), depth)),
-            };
-            if let Some((have, depth)) = request {
-                let (ids, objects) =
-                    download_history(repo, session, &branch.name, have, depth, &mut stubs).await?;
-                report.snapshots_received += ids.len();
-                report.objects_received += objects;
-                fresh_ids.extend(ids);
-                if !repo.has_snapshot(tip) {
-                    return Err(SdkError::Remote(format!(
-                        "server did not send snapshot {tip} (tip of '{}')",
-                        branch.name
-                    )));
+    let mut incoming = Incoming::default();
+    let fetched: Result<()> = async {
+        for branch in &branches {
+            let old = repo.remote_tip(&tree_name, remote, &branch.name)?;
+            if old == branch.tip && deepen.is_none() {
+                continue;
+            }
+            if let Some(tip) = branch.tip.as_deref() {
+                let request = match deepen {
+                    // Deepen: ask for the newest (local depth + N) snapshots of
+                    // the branch; those already stored are skipped.
+                    Some(n) => {
+                        // The depth is counted in stored history.
+                        incoming.store(repo, &tree_name, remote, None)?;
+                        let base = [Some(tip), old.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .find(|id| repo.has_snapshot(id));
+                        let local = match base {
+                            Some(id) => repo.ancestry(id)?.len(),
+                            None => 0,
+                        };
+                        let total = u32::try_from(local).unwrap_or(u32::MAX).saturating_add(n);
+                        Some((None, Some(total)))
+                    }
+                    None if incoming.knows(repo, tip) => None,
+                    None => Some((old.as_deref().filter(|o| repo.has_snapshot(o)), depth)),
+                };
+                if let Some((have, depth)) = request {
+                    let (ids, objects) = download_history(
+                        repo,
+                        session,
+                        &branch.name,
+                        have,
+                        depth,
+                        &mut stubs,
+                        &mut incoming,
+                    )
+                    .await?;
+                    report.snapshots_received += ids.len();
+                    report.objects_received += objects;
+                    fresh_ids.extend(ids);
+                    if !incoming.knows(repo, tip) {
+                        return Err(SdkError::Remote(format!(
+                            "server did not send snapshot {tip} (tip of '{}')",
+                            branch.name
+                        )));
+                    }
                 }
             }
+            if old != branch.tip {
+                incoming
+                    .remote_tips
+                    .push((branch.name.clone(), branch.tip.clone()));
+                report
+                    .updated
+                    .push((branch.name.clone(), old, branch.tip.clone()));
+            }
         }
-        if old != branch.tip {
-            repo.set_remote_tip(&tree_name, remote, &branch.name, branch.tip.as_deref())?;
-            report
-                .updated
-                .push((branch.name.clone(), old, branch.tip.clone()));
-        }
+        Ok(())
     }
+    .await;
+    // What arrived completely is kept even when a later branch failed.
+    let adopted = (adopt && fetched.is_ok()).then_some(branches.as_slice());
+    let stored = incoming.store(repo, &tree_name, remote, adopted);
+    fetched?;
+    stored?;
 
     if !fresh_ids.is_empty() || deepen.is_some() {
         repo.update_shallow_boundary(&tree_name, fresh_ids.iter().map(String::as_str))?;
@@ -154,9 +226,9 @@ pub(crate) async fn fetch_with(
 }
 
 /// `Pull` one branch's missing snapshots (at most `depth`), download their
-/// objects, then persist the snapshot records (objects first, so a record
-/// never exists without its content). Returns `(ids of the snapshots
-/// written, objects downloaded)`.
+/// objects, then queue the snapshot records in `incoming` (objects first,
+/// so a record never exists without its content). Returns `(ids of the
+/// snapshots received, objects downloaded)`.
 async fn download_history(
     repo: &Repository,
     session: &mut RemoteSession,
@@ -164,6 +236,7 @@ async fn download_history(
     have: Option<&str>,
     depth: Option<u32>,
     stubs: &mut Stubs,
+    incoming: &mut Incoming,
 ) -> Result<(Vec<String>, usize)> {
     let req = wire::PullRequest {
         tenant_id: Some(tenant_id(&session.tree.tenant_id)),
@@ -178,14 +251,14 @@ async fn download_history(
     let mut fresh = Vec::new();
     for rec in &resp.snapshots {
         let snap = Snapshot::from_record(rec)?;
-        if !repo.has_snapshot(&snap.id) && seen.insert(snap.id.clone()) {
+        if !incoming.knows(repo, &snap.id) && seen.insert(snap.id.clone()) {
             fresh.push(snap);
         }
     }
     // A shallow request cuts history on purpose: the oldest snapshots
     // become the shallow boundary instead of an error.
     if depth.is_none() {
-        check_parents_known(&fresh, |id| repo.has_snapshot(id))?;
+        check_parents_known(&fresh, |id| incoming.knows(repo, id))?;
     }
 
     let hinted = resp
@@ -212,10 +285,10 @@ async fn download_history(
     // ---- end pack-delta ----
     let objects = packed + ensure_objects(repo, session, &fresh, &hinted, &stubbed, stubs).await?;
     stubs.received.extend(stubbed);
-    for snap in &fresh {
-        repo.write_snapshot(snap)?;
-    }
-    Ok((fresh.into_iter().map(|s| s.id).collect(), objects))
+    let ids: Vec<String> = fresh.iter().map(|s| s.id.clone()).collect();
+    incoming.ids.extend(ids.iter().cloned());
+    incoming.records.extend(fresh);
+    Ok((ids, objects))
 }
 
 /// Every parent of every snapshot in `fresh` must be stored locally or
@@ -287,6 +360,9 @@ async fn ensure_objects(
     // Blobs and chunk lists named by the manifests.
     let mut blobs = BTreeSet::new();
     let mut chunk_lists = BTreeSet::new();
+    // Successive manifests of a history share almost all of their entries:
+    // each distinct object is looked up on disk once, not once per snapshot.
+    let mut present: std::collections::HashSet<ObjectHash> = std::collections::HashSet::new();
     for hash in &manifests {
         for entry in repo.read_manifest(hash)?.entries {
             stubs.mentioned.insert(entry.path.clone());
@@ -306,7 +382,12 @@ async fn ensure_objects(
             if entry.chunked {
                 chunk_lists.insert(entry.hash);
             }
-            if !store.has(&entry.hash) {
+            if present.contains(&entry.hash) || blobs.contains(&entry.hash) {
+                continue;
+            }
+            if store.has(&entry.hash) {
+                present.insert(entry.hash);
+            } else {
                 blobs.insert(entry.hash);
             }
         }
@@ -403,7 +484,7 @@ pub(crate) async fn pull(
     tree: &str,
     remote: &str,
     branch: Option<&str>,
-    opts: FetchOptions,
+    opts: PullOptions,
 ) -> Result<PullReport> {
     let tree_name = repo.tree(tree)?.name;
     if repo.merge_state(&tree_name)?.is_some() {
@@ -413,7 +494,8 @@ pub(crate) async fn pull(
     let branch = branch.map_or_else(|| current.clone(), str::to_string);
 
     let mut session = session::open(repo, &tree_name, remote, Access::Read).await?;
-    let (fetch, server_branches) = fetch_with(repo, &tree_name, remote, &mut session, opts).await?;
+    let (fetch, server_branches) =
+        fetch_with(repo, &tree_name, remote, &mut session, opts.fetch, false).await?;
     if !server_branches.iter().any(|b| b.name == branch) {
         return Err(SdkError::BranchNotFound(format!("{remote}/{branch}")));
     }
@@ -436,13 +518,34 @@ pub(crate) async fn pull(
     let outcome = match plan {
         Integration::UpToDate => MergeOutcome::UpToDate,
         Integration::FastForward(to) => {
+            // hooks: a fast-forward pull is a merge for the merge hooks.
+            let hook = if opts.skip_hooks {
+                None
+            } else {
+                Some(crate::hooks::MergeHook {
+                    tree: repo.load_tree(&tree_name)?,
+                    branch: branch.clone(),
+                    source: format!("{remote}/{branch}"),
+                    source_tip: to.clone(),
+                    old_tip: old.clone(),
+                    fast_forward: true,
+                    remote: Some(remote.to_string()),
+                })
+            };
+            if let Some(hook) = &hook {
+                hook.pre(repo)?;
+            }
             if is_current {
                 // Refuses (DirtyWorkingTree) before touching anything if
                 // there are uncommitted changes.
                 repo.checkout(&tree_name, &to, false)?;
             }
             repo.set_branch_tip(&tree_name, &branch, Some(&to))?;
-            MergeOutcome::FastForward { to }
+            let outcome = MergeOutcome::FastForward { to };
+            if let Some(hook) = &hook {
+                hook.post(repo, &outcome);
+            }
+            outcome
         }
         Integration::Diverged(to) => {
             if !is_current {
@@ -450,11 +553,16 @@ pub(crate) async fn pull(
                     "branch '{branch}' has diverged from {remote}/{branch}; switch to it and run `wt pull` to merge"
                 )));
             }
-            let opts = MergeOptions {
+            let merge = MergeOptions {
                 message: Some(format!("Merge {remote}/{branch} into {branch}")),
+                skip_hooks: opts.skip_hooks,
                 ..MergeOptions::default()
             };
-            repo.merge(&tree_name, &to, opts)?
+            let via = crate::hooks::MergeVia {
+                remote,
+                source: &format!("{remote}/{branch}"),
+            };
+            repo.merge_from(&tree_name, &to, merge, Some(via))?
         }
     };
 

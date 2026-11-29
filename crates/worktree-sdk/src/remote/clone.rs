@@ -151,10 +151,9 @@ async fn clone_into(
         repo.init_sparse_patterns(&root, sparse)?;
     }
 
-    let (_, branches) = fetch_with(&repo, &root, ORIGIN, &mut session, opts).await?;
-    for branch in &branches {
-        repo.set_branch_tip(&root, &branch.name, branch.tip.as_deref())?;
-    }
+    // The fetch also creates the local branches, in the same commit as
+    // the history they point at.
+    fetch_with(&repo, &root, ORIGIN, &mut session, opts, true).await?;
     // sparse (§15.4): content outside the sparse set is fetched on demand.
     repo.install_lazy_fetcher();
     let head = repo.current_branch(&root)?;

@@ -63,7 +63,7 @@ func (l fixedLimits) Effective(*domain.Tenant) domain.TenantLimits {
 
 // packHarness is a harness whose service has DocStore support and packs
 // configured with a temporary spool directory.
-func packHarness(t *testing.T, mutate ...func(*PackOptions)) (*harness, PackOptions) {
+func packHarness(t testing.TB, mutate ...func(*PackOptions)) (*harness, PackOptions) {
 	t.Helper()
 	h := newHarness(t)
 	h.svc.d.Store = docFakeStore{fakeStore: h.store, docs: meta.NewMemory()}
@@ -300,16 +300,31 @@ func TestUploadPackResume(t *testing.T) {
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		q, _ := h.client.QueryUpload(ctx, &syncpb.QueryUploadRequest{UploadId: "res-2"})
-		if q.GetOffset() == 100 {
+		// A small upload is not recorded while it runs, so QueryUpload
+		// does not know it yet: watch the spool file.
+		if fi, err := os.Stat(spoolPath(o.SpoolDir, "res-2")); err == nil && fi.Size() == 100 {
 			break
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("server never spooled the first chunk: %+v", q)
+			t.Fatal("server never spooled the first chunk")
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
+	if q, _ := h.client.QueryUpload(ctx, &syncpb.QueryUploadRequest{UploadId: "res-2"}); q.GetFound() {
+		t.Fatalf("a running small upload is recorded: %+v", q)
+	}
 	cancel()
+	// The interruption records it for the resume.
+	for {
+		q, _ := h.client.QueryUpload(ctx, &syncpb.QueryUploadRequest{UploadId: "res-2"})
+		if q.GetFound() && q.GetOffset() == 100 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("interrupted upload was not recorded: %+v", q)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	// The upload stays locked until the handler notices; retry briefly.
 	for {
 		resp, err = h.sendPack(ctx, "res-2", "", pack2, 100, 1<<20)
@@ -580,5 +595,87 @@ func TestDownloadPackDeltasAgainstHaves(t *testing.T) {
 		if o.Base != nil && *o.Base != c1.manifest && hash.Sum([]byte(text)) != *o.Base {
 			t.Fatalf("unreachable base %s used", o.Base.Hex())
 		}
+	}
+}
+
+// An entry whose content does not match the hash it claims is rejected
+// and never replaces the stored object of that hash; a delta against it is
+// rejected too, since its base is neither a valid entry of the pack nor an
+// object the caller may read.
+func TestUploadPackRejectsContentUnderAnotherHash(t *testing.T) {
+	h, _ := packHarness(t)
+	ctx := h.as("alice")
+	secret := []byte(bigText("secret", 300))
+	secretHash := hash.Sum(secret)
+	// Stored, but not reachable from any tree.
+	if _, err := h.uploadObjects(ctx, &syncpb.ObjectData{Hash: hashToPB(secretHash), Kind: syncpb.ObjectKind_OBJECT_KIND_BLOB, Data: secret}); err != nil {
+		t.Fatal(err)
+	}
+	forged := []byte(bigText("forged", 300))
+	target := append(append([]byte(nil), forged...), "tail"...)
+	honest := []byte(bigText("honest", 300))
+
+	var buf bytes.Buffer
+	pw := newPackWriter(&buf, true)
+	blob := uint8(syncpb.ObjectKind_OBJECT_KIND_BLOB)
+	if _, err := pw.add(secretHash, blob, forged, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if delta, err := pw.add(hash.Sum(target), blob, target, &secretHash, forged); err != nil || !delta {
+		t.Fatalf("delta entry: %v %v", delta, err)
+	}
+	if _, err := pw.add(hash.Sum(honest), blob, honest, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.finish(); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := h.sendPack(ctx, "forged-1", "", buf.Bytes(), 0, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejected := map[hash.Hash]bool{}
+	for _, r := range resp.GetRejected() {
+		rejected[hash.Hash(r.GetValue())] = true
+	}
+	if len(rejected) != 2 || !rejected[secretHash] || !rejected[hash.Sum(target)] {
+		t.Fatalf("rejected = %v, want the forged entry and the delta on it", resp.GetRejected())
+	}
+	if resp.GetObjectsStored() != 1 {
+		t.Fatalf("stored %d objects, want only the honest blob", resp.GetObjectsStored())
+	}
+	if got, err := h.objects.Get(h.as("alice"), secretHash); err != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("the stored object changed: %v", err)
+	}
+	if ok, _ := h.objects.Has(h.as("alice"), hash.Sum(target)); ok {
+		t.Fatal("the delta on the forged entry was stored")
+	}
+	if got, err := h.objects.Get(h.as("alice"), hash.Sum(honest)); err != nil || !bytes.Equal(got, honest) {
+		t.Fatalf("honest blob: %v", err)
+	}
+
+	// A forged entry nothing builds on is checked by the store workers.
+	buf.Reset()
+	pw = newPackWriter(&buf, true)
+	lone := []byte(bigText("lone", 300))
+	if _, err := pw.add(secretHash, blob, forged, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.add(hash.Sum(lone), blob, lone, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.finish(); err != nil {
+		t.Fatal(err)
+	}
+	resp, err = h.sendPack(ctx, "forged-2", "", buf.Bytes(), 0, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.GetRejected()) != 1 || hash.Hash(resp.GetRejected()[0].GetValue()) != secretHash || resp.GetObjectsStored() != 1 {
+		t.Fatalf("lone forged entry: %+v", resp)
+	}
+	if got, err := h.objects.Get(h.as("alice"), secretHash); err != nil || !bytes.Equal(got, secret) {
+		t.Fatalf("the stored object changed: %v", err)
 	}
 }

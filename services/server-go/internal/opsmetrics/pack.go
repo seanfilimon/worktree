@@ -20,3 +20,18 @@ var (
 func packCounters() []*Counter {
 	return []*Counter{PackBytes, PackObjectBytes, PackBytesSaved, PackDeltas, PackUploadResumes}
 }
+
+// Metadata store write counters, incremented by meta.Bolt. Writers that
+// arrive while a commit is in flight share the next transaction, so under
+// concurrent load transactions grow more slowly than writes; their ratio
+// is the average number of writes one commit (one pair of fsyncs) carried.
+var (
+	MetaWrites = NewCounter("worktree_meta_writes_total",
+		"Write operations on the metadata store.", "")
+	MetaWriteTransactions = NewCounter("worktree_meta_write_transactions_total",
+		"Write transactions committed or rolled back by the metadata store (one or more writes each).", "")
+)
+
+func metaCounters() []*Counter {
+	return []*Counter{MetaWrites, MetaWriteTransactions}
+}

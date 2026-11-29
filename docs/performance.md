@@ -12,6 +12,7 @@ hotspots were fixed. Limits and tuning flags are specified in
 - [5. Hotspots fixed](#5-hotspots-fixed)
 - [6. Known hotspots not fixed yet](#6-known-hotspots-not-fixed-yet)
 - [7. v0.8: pack and delta transfer](#7-v08-pack-and-delta-transfer)
+- [8. v0.8 performance and durability pass](#8-v08-performance-and-durability-pass)
 
 ---
 
@@ -47,6 +48,7 @@ the developer's own credentials are never read or written.
 | `clone` | Clones a seeded tree (`--files` × `--file-size`) `--iterations` times into fresh directories. | `clone` (MB/s = tree bytes) |
 | `search` | One cold search first (builds the code index), then `--iterations` code searches per worker over the bench tenant's trees (`GET /api/v1/search/code?q=…&tenant=…`). Zero hits count as an error. | `search (cold)`, `search` |
 | `edits` (v0.8, §7; not part of `all`) | Its own tree of `--files` source-like text files of `--file-size` bytes, pushed once; every later round inserts one line into `--changed` files (default 10) and pushes. Prints what went over the wire (pack bytes and deltas, or whole objects with `WT_NO_PACK=1`). | `edits: initial push`, `edits: push` (MB/s = bytes sent), `edits: snapshot (local)` |
+| `local` (§9; not part of `all`, needs no server) | Its own tree of `--files` × `--file-size`. One first snapshot; then per round a clean `status`, `--changed` files (default 10) rewritten, a `diff` against the head and a snapshot; then switches between two branches that differ in `--changed` files; then `log` of the whole history. Every operation opens the repository first, as each `wt` command does. | `local: first snapshot`, `local: status (clean)`, `local: diff`, `local: snapshot`, `local: switch`, `local: log` |
 
 Other flags: `--workload push,clone,search` (any subset, in order),
 `--concurrency/-c`, `--iterations/-n`, `--policies N` (creates N
@@ -63,6 +65,16 @@ per second of the phase's wall time) and MB/s where meaningful. The
 process exits non-zero when any operation failed and then prints the tail
 of the started server's log. `--json` prints the configuration and the
 rows as one JSON document instead of the table.
+
+`--compare BASELINE.json` reads an earlier `--json` report and prints each
+row of this run next to the row of the same name: p50 and ops/s before and
+after, and the change in percent (with `--json`, as `comparison`).
+
+```sh
+worktree-bench --workload local --files 20000 --file-size 1k --json > before.json
+# ... change something, rebuild ...
+worktree-bench --workload local --files 20000 --file-size 1k --compare before.json
+```
 
 ## 2. Go benchmarks
 
@@ -370,3 +382,151 @@ Server counters (`GET /metrics`, Packs.md §4) report the same numbers in
 production: `worktree_pack_bytes_total`, `worktree_pack_object_bytes_total`,
 `worktree_pack_bytes_saved_total` and `worktree_pack_deltas_total` per
 direction, and `worktree_pack_upload_resumes_total`.
+
+## 8. v0.8 performance and durability pass
+
+Measured on an Apple M5 Pro (15 cores, APFS), original v0.8.0 against the
+pass, back to back; other software was using several cores, so differences
+under about 10 % are noise. Several items of §6 are closed by it.
+
+| What | Before | After |
+|---|---:|---:|
+| `wt snapshot`, first, 100 × 1 MiB | 587 ms | 87 ms |
+| `wt snapshot`, first, 10,000 × 2 KiB | 1,847 ms | 1,053 ms |
+| `wt switch`, 10,000 files, 10 % differ | 511 ms | 367 ms |
+| `wt diff`, 10 edited 1 MiB files | 62 ms | 43 ms |
+| push, 1 client, 2,000 × 4 KiB (p50) | 5,305 ms | 341 ms |
+| push, 8 clients × 200 × 4 KiB (p50) | 3,677 ms | 624 ms |
+| initial push, 500 × 100 KiB (p50) | 1,995 ms | 437 ms |
+| clone, 1 client, 2,000 files (p50) | 683 ms | 459 ms |
+| clone, 8 clients at once (p50) | 372 ms | 463 ms ¹ |
+| code search, 300 policies (p50) | 16.6 ms | 10.0 ms |
+| `IngestPack/store=disk` (500 × 100 KiB) | 1.53 s | 0.25 s |
+| `Push/store=disk` (10k-entry manifests) | 6.0 ms | 1.9 ms |
+| `Negotiate/store=disk` (10k hashes) | 25.9 ms | 11.0 ms |
+
+¹ The client now syncs every object it stores (it synced nothing before);
+eight clones on one machine queue on the disk.
+
+Client (`worktree-sdk`, `worktree-protocol`):
+
+- Scanning, storing and checking out files run on all cores above 64
+  files with I/O (`repo/working.rs`); results are folded in walk order.
+- Packs are built in parallel windows and downloaded packs are stored by
+  four workers (`remote/pack.rs`); the bytes of a pack are unchanged.
+- Durability (`repo/fsutil.rs`, [storage format](./storage-format.md#durability)):
+  objects and metadata are synced before the rename, a branch move is a
+  full-flush commit point. `WT_FSYNC=0` disables it.
+- Diff matches lines once per file and skips hashing common leading and
+  trailing lines (`diff/`); the index is saved compactly and only when it
+  changed; snapshot records are cached per repository handle; the release
+  profile uses fat LTO.
+
+Server (`services/server-go`):
+
+- `objstore.BatchPutter`: each object is synced before it is visible, and
+  one `Flush` per upload syncs the fan-out directories and (macOS) the
+  drive cache. This closes "per-object fsync and rename" and the missing
+  directory sync that could lose an acknowledged object on power loss.
+- zstd encoders are no longer limited to one compression at a time;
+  uploads are hashed and stat'ed once (`objstore.PutVerified`); the pack
+  pre-scan reads framing only.
+- Decoded manifests are cached (64 MiB LRU, existence re-checked on a
+  hit); compiled policies are reused while `meta.Bolt.PolicyGeneration`
+  is unchanged; the snapshots of a push are stored in one transaction;
+  `Negotiate` checks objects with 16 workers.
+
+Still open: the remaining metadata transactions of a push (branch move,
+staged clear, reflog, push record, audit) each commit and fsync on their
+own; `reachable` loads the whole history log per download request; object
+downloads decompress and recompress; code search rebuilds every file's
+trigrams per push.
+
+## 9. Second pass: one commit per push, group commit, parallel transfer
+
+Before: the tip of §8. After: this pass. Same machine (Apple M-series,
+macOS, APFS, syncing on), release builds, the server started by the bench.
+The machine was busy during the runs (load average 15–20), so every number
+is the median of three interleaved runs and differences under about 20%
+are noise.
+
+### 9.1 End-to-end (`worktree-bench`, p50 in ms)
+
+| Scenario | Operation | Before | After | Change |
+|---|---|---:|---:|---:|
+| A: 1 client, 2,000 × 4 KiB, 10 changed | push | 86 | 52 | −40% |
+| | clone | 648 | 539 | −17% |
+| B: 8 clients, 200 × 4 KiB, all changed | push | 690 | 383 | −44% |
+| | clone | 530 | 450 | −15% |
+| | search | 3.4 | 3.5 | = |
+| C: `edits`, 500 × 100 KiB, 10 changed | initial push | 655 | 459 | −30% |
+| | push | 82 | 37 | −55% |
+| D: 8 clients, 20 × 1 KiB, 300 policies | push | 478 | 99 | −79% |
+| | search | 13.5 | 11.5 | −15% |
+| E: 4 clients, 5,000 × 512 B, 10 changed | push | 219 | 70 | −68% |
+
+Throughput in D went from 11 to 34 pushes per second. Tail latencies (p95)
+in A and E did not improve: they are the first push of each tree, which is
+bound by the client storing and syncing every file.
+
+Local operations (`--workload local`, one client, p50 in ms):
+
+| Tree | Operation | Before | After | Change |
+|---|---|---:|---:|---:|
+| 20,000 × 1 KiB | status (clean) | 105 | 73 | −30% |
+| | diff (10 changed) | 104 | 83 | −20% |
+| | snapshot (10 changed) | 132 | 85 | −36% |
+| | switch (10 differ) | 117 | 98 | −16% |
+| 2,000 × 4 KiB | status (clean) | 27 | 24 | −13% |
+| | diff | 28 | 24 | −15% |
+| | snapshot | 40 | 33 | = |
+
+### 9.2 Go benchmarks (ms per operation)
+
+| Benchmark | Before | After |
+|---|---:|---:|
+| `DownloadPack` 200 × 256 KiB | 540 | 125 |
+| `DownloadPack` 2,000 × 4 KiB | 190 | 52–147 |
+| `IngestPack/store=disk` | 250 | 178 |
+| code index rebuild | 135 | 49 |
+| `ReachableDeepHistory` (5,000 snapshots) | 12.5 | 0.07 |
+
+### 9.3 What changed
+
+Server (`services/server-go`):
+
+- A push is one metadata transaction (`syncsvc/push_commit.go`,
+  `meta.Bolt.Atomic`): snapshots, branch move, reflog, push record and
+  audit entry commit together or not at all. It was five commits, each
+  with its own flush of the drive cache.
+- Group commit (`meta/groupcommit.go`): writers that arrive while a commit
+  is being flushed share the next one. A write that fails is taken out of
+  its group and reported alone. `worktree_meta_writes_total` against
+  `worktree_meta_write_transactions_total` shows the ratio.
+- Pack upload: objects are compressed once and the compressed frame is
+  stored as it is (`objstore.PutDeferredFrame`); hashes are verified on the
+  worker pool, entries used as delta bases before they are used; the upload
+  record is written only for uploads over 4 MiB.
+- Pack download reads and recompresses objects ahead on eight workers,
+  within 64 objects and 32 MiB.
+- `reachable` reads history a page at a time and stops at the first page
+  that answers the request.
+- The code index analyses files on eight workers.
+
+Client (`worktree-sdk`):
+
+- One commit point per operation (`repo/fsutil.rs`
+  `write_atomic_commit_batch`): the snapshot record and the branch ref of a
+  snapshot or merge, all records of a fetch, and the records and local
+  branches of a clone are written under temporary names, flushed once and
+  renamed, records before refs. A clone of a tree with several branches had
+  one full flush per branch.
+- The scan lists directories first and stats the files on all cores above
+  1,024 files; a large stat cache is parsed while the directories are
+  walked. An unchanged file that the head snapshot already has is not
+  looked up in the object store again.
+
+Still open: the first push of a large tree is bound by the client writing
+and syncing every object; object downloads outside packs decompress and
+recompress; code search rebuilds every file's trigrams per push.
+

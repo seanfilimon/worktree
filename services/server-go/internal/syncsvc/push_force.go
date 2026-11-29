@@ -162,63 +162,74 @@ func (s *Service) checkForcePush(ctx context.Context, p *domain.Principal, t *do
 	return nil, nil
 }
 
-// afterPush runs the v0.8 bookkeeping of an accepted push that moved the
-// branch: it annotates the branch.pushed payload and branch.push audit
-// details, records the server reflog, publishes branch.force_pushed and
-// audits protection bypasses.
-func (s *Service) afterPush(ctx context.Context, p *domain.Principal, t *domain.Tree, branch, oldTip, newTip string, count int, st *pushState, payload map[string]any, details map[string]string) {
-	bypass := len(st.bypassed) > 0
+// annotatePush marks the branch.pushed payload and the branch.push audit
+// details of a forced push or one that bypassed branch protection.
+func annotatePush(st *pushState, payload map[string]any, details map[string]string) {
 	if st.forced {
 		payload["forced"] = true
 		details["forced"] = "true"
 	}
-	if bypass {
+	if len(st.bypassed) > 0 {
 		payload["bypass"] = true
 		details["bypass"] = "true"
 		details["bypassed"] = strings.Join(st.bypassed, "; ")
 	}
-	s.recordReflog(ctx, p, t, ReflogEntry{
-		Branch:   branch,
-		OldTip:   oldTip,
-		NewTip:   newTip,
-		Forced:   st.forced,
+}
+
+// recordPush writes the v0.8 records of an accepted push that moved the
+// branch: the server reflog entry and, when branch protection was
+// bypassed, its audit record. It only writes to the metadata store, so it
+// may run inside the push's commit transaction.
+func (s *Service) recordPush(ctx context.Context, c *pushCommit) {
+	bypass := len(c.st.bypassed) > 0
+	s.recordReflog(ctx, c.p, c.t, ReflogEntry{
+		Branch:   c.branch,
+		OldTip:   c.oldTip,
+		NewTip:   c.newTip,
+		Forced:   c.st.forced,
 		Bypass:   bypass,
-		Bypassed: st.bypassed,
-		Count:    count,
+		Bypassed: c.st.bypassed,
+		Count:    len(c.snaps),
 	})
-	if st.forced {
-		s.publish(domain.Event{
-			Type:     domain.EventBranchForced,
-			TenantID: t.TenantID,
-			TreeID:   t.ID,
-			Actor:    p.Username,
-			Payload: map[string]any{
-				"branch":  branch,
-				"old_tip": oldTip,
-				"new_tip": newTip,
-				"bypass":  bypass,
-			},
-		})
-	}
 	if bypass {
 		operation := "push"
-		if st.forced {
+		if c.st.forced {
 			operation = "force_push"
 		}
-		s.audit(ctx, p, domain.AuditEvent{
-			TenantID:     t.TenantID,
+		s.audit(ctx, c.p, domain.AuditEvent{
+			TenantID:     c.t.TenantID,
 			Action:       AuditProtectionBypassed,
 			ResourceType: "branch",
-			ResourceID:   t.ID + "/" + branch,
+			ResourceID:   c.t.ID + "/" + c.branch,
 			Details: map[string]string{
-				"tree":      t.Name,
-				"branch":    branch,
+				"tree":      c.t.Name,
+				"branch":    c.branch,
 				"operation": operation,
 				"bypass":    "true",
-				"rules":     strings.Join(st.bypassed, "; "),
-				"old_tip":   oldTip,
-				"new_tip":   newTip,
+				"rules":     strings.Join(c.st.bypassed, "; "),
+				"old_tip":   c.oldTip,
+				"new_tip":   c.newTip,
 			},
 		})
 	}
+}
+
+// publishForced publishes branch.force_pushed for a push that rewound the
+// branch.
+func (s *Service) publishForced(p *domain.Principal, t *domain.Tree, branch, oldTip, newTip string, st *pushState) {
+	if !st.forced {
+		return
+	}
+	s.publish(domain.Event{
+		Type:     domain.EventBranchForced,
+		TenantID: t.TenantID,
+		TreeID:   t.ID,
+		Actor:    p.Username,
+		Payload: map[string]any{
+			"branch":  branch,
+			"old_tip": oldTip,
+			"new_tip": newTip,
+			"bypass":  len(st.bypassed) > 0,
+		},
+	})
 }

@@ -20,6 +20,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/zeebo/blake3"
@@ -230,7 +231,9 @@ func applyDelta(base, delta []byte, maxOut uint64) ([]byte, error) {
 // ---- zstd ----
 
 var (
-	packEncoder, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	// Concurrency: EncodeAll blocks while all encoders are busy, so with 1
+	// concurrent pack downloads compressed their entries one at a time.
+	packEncoder, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)))
 	packDecoder, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(0), zstd.WithDecoderMaxMemory(packMaxPayload))
 )
 
@@ -290,6 +293,26 @@ func (pw *packWriter) depthOf(h hash.Hash) uint8 { return pw.depth[h] }
 // at least 25 % and the chain stays within PackMaxDeltaDepth. It reports
 // whether a delta was written; objects already in the pack are skipped.
 func (pw *packWriter) add(h hash.Hash, kind uint8, data []byte, baseHash *hash.Hash, baseData []byte) (bool, error) {
+	return pw.addCompressed(h, kind, data, baseHash, baseData, nil)
+}
+
+// compressWhole returns the zstd payload a compressing packWriter would
+// write for a whole entry of data, nil when it would store it raw. It lets
+// callers compress several objects at once, ahead of writing them.
+func compressWhole(data []byte) []byte {
+	if len(data) < packMinCompress {
+		return nil
+	}
+	if z := packEncoder.EncodeAll(data, make([]byte, 0, len(data)/2+64)); len(z) < len(data) {
+		return z
+	}
+	return nil
+}
+
+// addCompressed is add for a caller that may already have compressed the
+// object: whole, when not nil, is compressWhole(data) and is used if the
+// object is written whole by a compressing writer.
+func (pw *packWriter) addCompressed(h hash.Hash, kind uint8, data []byte, baseHash *hash.Hash, baseData, whole []byte) (bool, error) {
 	if pw.err != nil {
 		return false, pw.err
 	}
@@ -303,22 +326,27 @@ func (pw *packWriter) add(h hash.Hash, kind uint8, data []byte, baseHash *hash.H
 		if d < PackMaxDeltaDepth && len(data) >= deltaBlock && len(baseData) <= packMaxDeltaBase {
 			delta := encodeDelta(baseData, data)
 			if deltaPaysOff(len(delta), len(data)) {
-				pw.entry(packTypeDelta, kind, h, baseHash, len(data), delta)
+				pw.entry(packTypeDelta, kind, h, baseHash, len(data), delta, nil)
 				pw.depth[h] = d + 1
 				pw.stats.Deltas++
 				return true, pw.err
 			}
 		}
 	}
-	pw.entry(packTypeWhole, kind, h, nil, len(data), data)
+	pw.entry(packTypeWhole, kind, h, nil, len(data), data, whole)
 	pw.depth[h] = 0
 	return false, pw.err
 }
 
-func (pw *packWriter) entry(typ, kind uint8, h hash.Hash, base *hash.Hash, size int, raw []byte) {
+// entry writes one entry with payload raw. z, when not nil, is
+// compressWhole(raw), computed by the caller.
+func (pw *packWriter) entry(typ, kind uint8, h hash.Hash, base *hash.Hash, size int, raw, z []byte) {
 	codec, payload := uint8(packCodecRaw), raw
-	if pw.compress && len(raw) >= packMinCompress {
-		if z := packEncoder.EncodeAll(raw, make([]byte, 0, len(raw)/2+64)); len(z) < len(raw) {
+	if pw.compress {
+		if z == nil {
+			z = compressWhole(raw)
+		}
+		if z != nil {
 			codec, payload = packCodecZstd, z
 		}
 	}
@@ -359,8 +387,27 @@ type packObject struct {
 	Kind uint8
 	Base *hash.Hash
 	Data []byte
-	Err  error
+	// Frame is the entry's zstd payload when it is a zstd frame of Data
+	// (a whole entry sent compressed), else nil.
+	Frame []byte
+	// Unverified is set when Data has not been checked against Hash yet
+	// (packReader.deferVerify): the consumer must call verify.
+	Unverified bool
+	Err        error
 }
+
+// verify checks the content of an Unverified object against its hash.
+func (o *packObject) verify() error {
+	if o.Unverified {
+		if hash.Sum(o.Data) != o.Hash {
+			return errHashMismatch
+		}
+		o.Unverified = false
+	}
+	return nil
+}
+
+var errHashMismatch = errors.New("content does not match its hash")
 
 // packReader reads a pack, verifying object hashes, the delta depth and
 // (after the end marker) the trailer.
@@ -370,6 +417,14 @@ type packReader struct {
 	consumed int64
 	depth    map[hash.Hash]uint8
 	done     bool
+	// framingOnly skips decoding payloads and verifying object hashes:
+	// entries come back with Hash, Kind and Base only. Framing, sizes,
+	// delta depth and the trailer are still checked.
+	framingOnly bool
+	// deferVerify leaves checking each object's content against its hash
+	// to the consumer (packObject.verify), so that several objects can be
+	// hashed at once. Sizes are still checked here.
+	deferVerify bool
 }
 
 func packReadErr(err error) error {
@@ -493,9 +548,20 @@ func (pr *packReader) next(lookup func(hash.Hash) ([]byte, bool)) (*packObject, 
 	case codec == packCodecRaw && payLen != rawLen:
 		return nil, packCorrupt("raw payload length mismatch")
 	}
+	var depth uint8
+	if obj.Base != nil {
+		depth = pr.depth[*obj.Base] + 1
+	}
+	if depth > PackMaxDeltaDepth {
+		return nil, packCorrupt("delta chain deeper than %d", PackMaxDeltaDepth)
+	}
 	payload := make([]byte, payLen)
 	if err := pr.fill(payload); err != nil {
 		return nil, err
+	}
+	pr.depth[obj.Hash] = depth
+	if pr.framingOnly {
+		return obj, nil
 	}
 	raw := payload
 	if codec == packCodecZstd {
@@ -508,15 +574,6 @@ func (pr *packReader) next(lookup func(hash.Hash) ([]byte, bool)) (*packObject, 
 		}
 		raw = out
 	}
-
-	var depth uint8
-	if obj.Base != nil {
-		depth = pr.depth[*obj.Base] + 1
-	}
-	if depth > PackMaxDeltaDepth {
-		return nil, packCorrupt("delta chain deeper than %d", PackMaxDeltaDepth)
-	}
-	pr.depth[obj.Hash] = depth
 
 	data := raw
 	if obj.Base != nil {
@@ -533,10 +590,14 @@ func (pr *packReader) next(lookup func(hash.Hash) ([]byte, bool)) (*packObject, 
 	switch {
 	case uint64(len(data)) != size:
 		obj.Err = errors.New("object size mismatch")
-	case hash.Sum(data) != obj.Hash:
-		obj.Err = errors.New("content does not match its hash")
+	case !pr.deferVerify && hash.Sum(data) != obj.Hash:
+		obj.Err = errHashMismatch
 	default:
 		obj.Data = data
+		obj.Unverified = pr.deferVerify
+		if obj.Base == nil && codec == packCodecZstd {
+			obj.Frame = payload
+		}
 	}
 	return obj, nil
 }

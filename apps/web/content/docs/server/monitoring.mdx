@@ -51,6 +51,7 @@ scrape_configs:
 | `worktree_mr_merges_total` | counter | Merge-request merges |
 | `worktree_gc_runs_total`, `worktree_gc_deleted_objects_total` | counter | Garbage collection |
 | `worktree_rate_limited_total` | counter | Requests refused by the rate limiter |
+| `worktree_meta_writes_total`, `worktree_meta_write_transactions_total` | counter | Write operations on the metadata store, and the transactions that carried them. Concurrent writes share a commit, so `writes / transactions` is the average number of writes per fsync pair |
 
 <Callout type="info">
   `/metrics` is unauthenticated. Do not expose it publicly; restrict it at your reverse proxy or firewall (see [Deployment](/docs/server/deployment)). Metrics carry no tenant or tree labels.

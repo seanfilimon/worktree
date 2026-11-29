@@ -93,6 +93,57 @@ fn snapshot_status_cycle() {
     assert!(fx.repo.read_file_at(&second, "src/main.rs").is_err());
 }
 
+/// A tree large enough for the parallel parts of the scan (stat of every
+/// file, stat cache parsed next to the walk) reports exactly what changed,
+/// in path order, with and without a stat cache.
+#[test]
+fn large_tree_status_and_snapshot() {
+    let fx = Fixture::new();
+    let path = |i: usize| format!("src/d{:02}/file{i:04}.txt", i / 100);
+    for i in 0..1300 {
+        fx.write(&path(i), &format!("file {i}\n"));
+    }
+    let first = fx.snap("first");
+    assert_eq!(fx.repo.manifest_of(&first).unwrap().entries.len(), 1300);
+    assert!(changes(&fx).is_empty());
+    // A second scan runs off the stat cache written by the first.
+    assert!(changes(&fx).is_empty());
+
+    fx.write(&path(7), "changed\n");
+    fx.write(&path(1299), "changed too\n");
+    fx.remove(&path(650));
+    fx.write("src/d06/added.txt", "new\n");
+    fx.write("zz/new-dir/added.txt", "new\n");
+    let expected = [
+        (path(7), ChangeKind::Modified),
+        ("src/d06/added.txt".to_string(), ChangeKind::Added),
+        (path(650), ChangeKind::Deleted),
+        (path(1299), ChangeKind::Modified),
+        ("zz/new-dir/added.txt".to_string(), ChangeKind::Added),
+    ];
+    assert_eq!(changes(&fx), expected);
+    // Without the stat cache every file is hashed again: same answer.
+    std::fs::remove_file(
+        fx.repo
+            .root()
+            .join(".wt/trees")
+            .join(&fx.tree)
+            .join("index.json"),
+    )
+    .unwrap();
+    assert_eq!(changes(&fx), expected);
+
+    let second = fx.snap("second");
+    let manifest = fx.repo.manifest_of(&second).unwrap();
+    assert_eq!(manifest.entries.len(), 1301);
+    assert!(manifest.get(&path(650)).is_none());
+    assert!(changes(&fx).is_empty());
+    // Every file of the new snapshot can be read back.
+    for entry in &manifest.entries {
+        fx.repo.read_file_at(&second, &entry.path).unwrap();
+    }
+}
+
 #[test]
 fn same_size_rewrite_is_detected_despite_index() {
     let fx = Fixture::new();

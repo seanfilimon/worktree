@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/klauspost/compress/zstd"
@@ -48,7 +49,11 @@ func codec() (*zstd.Encoder, *zstd.Decoder, error) {
 	codecOnce.Do(func() {
 		encoder, codecErr = zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(zstd.SpeedDefault),
-			zstd.WithEncoderConcurrency(1))
+			// EncodeAll borrows one of `concurrency` encoders and blocks
+			// while all are busy: with 1, every object compression in the
+			// process (upload streams, pack ingest workers, downloads)
+			// ran one at a time.
+			zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)))
 		if codecErr != nil {
 			return
 		}
@@ -84,6 +89,25 @@ func EncodeObject(content []byte, compress bool) ([]byte, error) {
 		return content, nil
 	}
 	return out, nil
+}
+
+// encodeWithFrame is EncodeObject for a caller that holds frame, a zstd
+// frame of content (or nil). The frame becomes the stored form when
+// EncodeObject would have compressed the content and the frame meets the
+// same bar (at least 10 % smaller, unless compression is mandatory);
+// otherwise the content is encoded as usual.
+func encodeWithFrame(content, frame []byte, compress bool) ([]byte, error) {
+	must := hasMagic(content)
+	if frame == nil || (!must && (!compress || len(content) < CompressMinSize)) {
+		return EncodeObject(content, compress)
+	}
+	n := int64(len(CompressedMagic) + len(frame))
+	if !must && n*10 > int64(len(content))*9 {
+		return EncodeObject(content, compress)
+	}
+	out := make([]byte, 0, n)
+	out = append(out, CompressedMagic[:]...)
+	return append(out, frame...), nil
 }
 
 // DecodeObject returns the content of a stored object file: the zstd frame

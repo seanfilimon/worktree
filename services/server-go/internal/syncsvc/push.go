@@ -59,7 +59,7 @@ const maxMissingReported = 5
 // operation_id idempotency; force pushes pass step 6 when allowed
 // (checkForcePush), owners may bypass branch protection in steps 3 and 7
 // (bypassProtection), and afterPush records the server reflog.
-func (s *Service) pushOnce(ctx context.Context, req *syncpb.PushRequest) (*syncpb.PushResponse, error) {
+func (s *Service) pushOnce(ctx context.Context, req *syncpb.PushRequest, op *pushOpRef) (*syncpb.PushResponse, error) {
 	p, err := requireAuth(ctx)
 	if err != nil {
 		return nil, err
@@ -169,18 +169,30 @@ func (s *Service) pushOnce(ctx context.Context, req *syncpb.PushRequest) (*syncp
 		}
 	}
 
-	// 8. Persist snapshots, then move the tip.
+	// 8. Persist the snapshots, move the tip and record the push.
 	now := s.now()
 	for _, snap := range pl.newSnaps {
 		snap.PushedBy = p.AccountID
 		snap.PushedAt = now
-		if err := s.putSnapshot(ctx, snap); err != nil {
-			return nil, err
-		}
 	}
-	if err := s.d.Store.CompareAndSwapBranchTip(ctx, t.ID, branch, serverTip, newTip); err != nil {
-		if !errors.Is(err, domain.ErrConflict) {
-			return nil, s.toStatus(ctx, err, "update branch")
+	payload := map[string]any{
+		"branch":  branch,
+		"old_tip": serverTip,
+		"new_tip": newTip,
+		"count":   len(pl.newSnaps),
+	}
+	details := map[string]string{
+		"tree":    t.Name,
+		"branch":  branch,
+		"old_tip": serverTip,
+		"new_tip": newTip,
+		"count":   fmt.Sprint(len(pl.newSnaps)),
+	}
+	annotatePush(st, payload, details) // v0.8 (§16.10)
+	c := &pushCommit{p: p, t: t, branch: branch, oldTip: serverTip, newTip: newTip, snaps: pl.newSnaps, st: st, details: details, op: op}
+	if err := s.commitPush(ctx, c); err != nil {
+		if !errors.Is(err, errTipMoved) {
+			return nil, err
 		}
 		current, terr := s.branchTip(ctx, t.ID, branch)
 		if terr != nil {
@@ -198,33 +210,13 @@ func (s *Service) pushOnce(ctx context.Context, req *syncpb.PushRequest) (*syncp
 			s.log.WarnContext(ctx, "push: clearing staged snapshot failed", "tree", t.ID, "branch", branch, "err", err)
 		}
 	}
-	payload := map[string]any{
-		"branch":  branch,
-		"old_tip": serverTip,
-		"new_tip": newTip,
-		"count":   len(pl.newSnaps),
-	}
-	details := map[string]string{
-		"tree":    t.Name,
-		"branch":  branch,
-		"old_tip": serverTip,
-		"new_tip": newTip,
-		"count":   fmt.Sprint(len(pl.newSnaps)),
-	}
-	s.afterPush(ctx, p, t, branch, serverTip, newTip, len(pl.newSnaps), st, payload, details) // v0.8 (§16.10)
+	s.publishForced(p, t, branch, serverTip, newTip, st) // v0.8 (§16.10)
 	s.publish(domain.Event{
 		Type:     domain.EventBranchPushed,
 		TenantID: t.TenantID,
 		TreeID:   t.ID,
 		Actor:    p.Username,
 		Payload:  payload,
-	})
-	s.audit(ctx, p, domain.AuditEvent{
-		TenantID:     t.TenantID,
-		Action:       "branch.push",
-		ResourceType: "branch",
-		ResourceID:   t.ID + "/" + branch,
-		Details:      details,
 	})
 	return &syncpb.PushResponse{Accepted: true, NewTip: snapshotIDToPB(newTip)}, nil
 }
@@ -261,6 +253,9 @@ type pushPlan struct {
 	manifests map[hash.Hash]*syncpb.ManifestRecord
 	// chunkObjects are the chunks of chunked entries found by checkObjects.
 	chunkObjects []hash.Hash
+	// trustedLinks maps the target blob of each symbolic link in a trusted
+	// branch-tip manifest to its recorded size (see trustedBlobs).
+	trustedLinks map[hash.Hash]uint64
 }
 
 // planPush validates the snapshot records of req (step 4 of Push).
@@ -429,6 +424,14 @@ func (s *Service) checkObjects(ctx context.Context, pl *pushPlan) error {
 	}
 	checked := make(map[hash.Hash]struct{})
 	trusted := s.trustedBlobs(ctx, pl) // hardening (§15.10)
+	// Symbolic-link targets are validated once per (blob, recorded size);
+	// links already present in a trusted branch tip were validated when
+	// that tip was pushed.
+	type linkKey struct {
+		h    hash.Hash
+		size uint64
+	}
+	linksChecked := make(map[linkKey]struct{})
 	for _, snap := range pl.newSnaps {
 		mh := snap.ManifestHash
 		if _, ok := pl.manifests[mh]; ok {
@@ -451,6 +454,27 @@ func (s *Service) checkObjects(ctx context.Context, pl *pushPlan) error {
 		pl.manifests[mh] = m
 		for _, e := range m.GetEntries() {
 			bh := hash.Hash(e.GetBlobHash().GetValue())
+			if e.GetSymlink() {
+				key := linkKey{bh, e.GetSize()}
+				_, seen := linksChecked[key]
+				size, known := pl.trustedLinks[bh]
+				if !seen && !(known && size == e.GetSize()) {
+					linksChecked[key] = struct{}{}
+					// The target is only length- and NUL-checked: it is
+					// stored as opaque bytes and never resolved here.
+					target, err := s.d.Objects.Get(ctx, bh)
+					switch {
+					case errors.Is(err, objstore.ErrNotFound):
+						// reported as a missing object below
+					case err != nil:
+						return s.toStatus(ctx, err, "object store")
+					default:
+						if verr := validateSymlinkTarget(e, target); verr != nil {
+							return status.Errorf(codes.FailedPrecondition, "symbolic link %s of snapshot %s is invalid: %v", e.GetPath(), snap.ID, verr)
+						}
+					}
+				}
+			}
 			if _, seen := checked[bh]; seen {
 				continue
 			}
@@ -540,6 +564,12 @@ func (s *Service) trustedBlobs(ctx context.Context, pl *pushPlan) map[hash.Hash]
 		for _, e := range m.GetEntries() {
 			if !e.GetChunked() {
 				trusted[hash.Hash(e.GetBlobHash().GetValue())] = struct{}{}
+			}
+			if e.GetSymlink() {
+				if pl.trustedLinks == nil {
+					pl.trustedLinks = make(map[hash.Hash]uint64)
+				}
+				pl.trustedLinks[hash.Hash(e.GetBlobHash().GetValue())] = e.GetSize()
 			}
 		}
 	}
@@ -659,7 +689,7 @@ func diffManifests(a, b *syncpb.ManifestRecord) []string {
 			j++
 		default:
 			x, y := ae[i], be[j]
-			if string(x.GetBlobHash().GetValue()) != string(y.GetBlobHash().GetValue()) || x.GetExecutable() != y.GetExecutable() {
+			if string(x.GetBlobHash().GetValue()) != string(y.GetBlobHash().GetValue()) || x.GetExecutable() != y.GetExecutable() || x.GetSymlink() != y.GetSymlink() {
 				out = append(out, x.GetPath())
 			}
 			i++
@@ -671,6 +701,12 @@ func diffManifests(a, b *syncpb.ManifestRecord) []string {
 
 // putSnapshot stores snap, treating a concurrent identical write (which
 // differs only in push metadata) as success.
+// snapshotBatchStore is implemented by metadata stores that can persist
+// several snapshots atomically (meta.Bolt).
+type snapshotBatchStore interface {
+	PutSnapshots(ctx context.Context, snaps []*domain.Snapshot) error
+}
+
 func (s *Service) putSnapshot(ctx context.Context, snap *domain.Snapshot) error {
 	err := s.d.Store.PutSnapshot(ctx, snap)
 	if err == nil {
