@@ -318,6 +318,94 @@ async fn remote_diverged_push_is_rejected_then_pull_merges() {
     assert_eq!(read(&b, "a.txt"), "a's change\n");
 }
 
+/// Several branches whose histories share snapshots: a clone creates every
+/// local branch with the history it points at, and a later fetch stores
+/// what all branches gained before any remote-tracking ref moves.
+#[tokio::test]
+async fn remote_clone_and_fetch_cover_every_branch() {
+    let (_home, server) = setup().await;
+    let a_dir = tempfile::tempdir().unwrap();
+    let (a, s2) = pushed_repo(a_dir.path(), &server).await;
+    let t = tree(&a);
+    // `feature` is one snapshot ahead of main, `empty-ish` equals main.
+    a.create_branch(&t, "same", None).unwrap();
+    a.switch_branch(
+        &t,
+        "feature",
+        worktree_sdk::SwitchOptions {
+            create: true,
+            force: false,
+        },
+    )
+    .unwrap();
+    write(&a, "feature.txt", "f1\n");
+    let f1 = snap(&a, "feature one");
+    for branch in ["feature", "same"] {
+        remote::push(&a, &t, "origin", Some(branch)).await.unwrap();
+    }
+
+    let b_dir = tempfile::tempdir().unwrap();
+    let b = clone_to(&server, &b_dir.path().join("b")).await;
+    let bt = tree(&b);
+    assert_eq!(tip(&b, "main").as_deref(), Some(s2.id.as_str()));
+    assert_eq!(tip(&b, "same").as_deref(), Some(s2.id.as_str()));
+    assert_eq!(tip(&b, "feature").as_deref(), Some(f1.id.as_str()));
+    for (branch, id) in [("main", &s2.id), ("same", &s2.id), ("feature", &f1.id)] {
+        assert_eq!(
+            b.remote_tip(&bt, "origin", branch).unwrap().as_deref(),
+            Some(id.as_str()),
+            "origin/{branch}"
+        );
+    }
+    assert!(repo_has(&b, &f1.id) && repo_has(&b, &s2.id));
+    assert_eq!(b.current_branch(&bt).unwrap(), "main");
+    assert_eq!(read(&b, "a.txt"), "two\n");
+    assert!(!b.root().join("feature.txt").exists());
+    assert!(b.status(&bt).unwrap().changes.is_empty());
+    // The other branches are complete: switching needs nothing more.
+    b.switch_branch(&bt, "feature", Default::default()).unwrap();
+    assert_eq!(read(&b, "feature.txt"), "f1\n");
+    b.switch_branch(&bt, "main", Default::default()).unwrap();
+
+    // Both branches advance; `feature` builds on the new main snapshot.
+    a.switch_branch(&t, "main", Default::default()).unwrap();
+    write(&a, "a.txt", "three\n");
+    let s3 = snap(&a, "third");
+    a.switch_branch(&t, "feature", Default::default()).unwrap();
+    a.merge(&t, "main", Default::default()).unwrap();
+    let f2 = a.branch_tip(&t, "feature").unwrap().unwrap();
+    for branch in ["main", "feature"] {
+        remote::push(&a, &t, "origin", Some(branch)).await.unwrap();
+    }
+
+    let fetched = remote::fetch(&b, &bt, "origin").await.unwrap();
+    assert_eq!(
+        fetched.updated,
+        vec![
+            ("feature".to_string(), Some(f1.id.clone()), Some(f2.clone())),
+            ("main".to_string(), Some(s2.id.clone()), Some(s3.id.clone())),
+        ]
+    );
+    // main's new snapshot arrives once although both branches contain it.
+    assert_eq!(fetched.snapshots_received, 2);
+    assert!(repo_has(&b, &s3.id) && repo_has(&b, &f2));
+    assert_eq!(
+        b.remote_tip(&bt, "origin", "feature").unwrap().as_deref(),
+        Some(f2.as_str())
+    );
+    assert_eq!(
+        tip(&b, "feature").as_deref(),
+        Some(f1.id.as_str()),
+        "fetch never moves local branches"
+    );
+    let pulled = remote::pull(&b, &bt, "origin", None).await.unwrap();
+    assert_eq!(
+        pulled.outcome,
+        MergeOutcome::FastForward { to: s3.id.clone() }
+    );
+    assert_eq!(read(&b, "a.txt"), "three\n");
+}
+
 fn repo_has(repo: &Repository, id: &str) -> bool {
     repo.has_snapshot(id)
 }

@@ -219,8 +219,7 @@ impl Repository {
                 signature: None,
             };
             crate::signing::sign_snapshot(self, &mut snapshot)?;
-            self.write_snapshot(&snapshot)?;
-            self.write_tip(tree, &branch, Some(&snapshot.id))?;
+            self.commit_snapshot(tree, &branch, &snapshot)?;
             self.save_index(tree, &working.index)?;
             let strategy = match opts.strategy {
                 MergeStrategy::Manual => String::new(),
@@ -552,8 +551,7 @@ impl Repository {
             signature: None,
         };
         crate::signing::sign_snapshot(self, &mut snapshot)?;
-        self.write_snapshot(&snapshot)?;
-        self.write_tip(tree, &branch, Some(&snapshot.id))?;
+        self.commit_snapshot(tree, &branch, &snapshot)?;
         self.save_index(tree, &working.index)?;
         self.append_reflog(&ReflogEntry {
             at: snapshot.created_at,

@@ -46,17 +46,32 @@ pub(crate) fn temp_path_for(target: &Path) -> PathBuf {
 // Durability
 //
 // A crash or power loss must never leave a ref pointing at data that did
-// not reach the disk, or a ref file that was renamed into place but is
-// empty (an empty branch file *means* "branch without snapshots").
+// not reach the disk, a snapshot record without its objects, or a ref file
+// that was renamed into place but is empty (an empty branch file *means*
+// "branch without snapshots").
 //
 // * Every file written atomically is synced before it is renamed
 //   ([`Sync::Data`]), and its directory entry is synced after.
 // * Objects are written by many threads at once: each file is synced as it
 //   is written, and the fan-out directories are remembered and synced
-//   together ([`sync_dirty_dirs`]) before a branch ref moves.
-// * A branch ref is the commit point ([`write_atomic_commit`]): it is
-//   written with a full flush of the drive's write cache, which on macOS
-//   also makes the cheaper syncs before it durable.
+//   together ([`sync_dirty_dirs`]) at the next commit point.
+// * A commit point ([`write_atomic_commit_batch`]) is what makes new
+//   history reachable: a branch ref that gets a tip (together with the
+//   record of the snapshot just created for it), or the snapshot records
+//   of a fetch (a later fetch trusts a stored record to have its objects).
+//   The files of one commit point — the records and every ref that moves
+//   with them — are written and synced under temporary names, then one
+//   full flush of the drive's write cache makes them and all the cheaper
+//   syncs before them durable (on macOS nothing less does), and only then
+//   are they renamed into place, records before refs.
+// * One operation has one commit point where it can: a snapshot, a merge
+//   or a branch move has one; a fetch has one for all of its branches; a
+//   clone has one for the fetched history and the local branches together.
+//   A pull that downloads has two, the fetch and the branch move.
+// * Everything else is synced but not flushed: configuration, HEAD, tags,
+//   remote-tracking refs, a branch ref without a tip (its whole content is
+//   the empty file), and snapshot records written on their own for a
+//   later branch move (rebase steps, stashes, staged work).
 //
 // `WT_FSYNC=0` turns all of it off (throw-away worktrees, benchmarks).
 // ---------------------------------------------------------------------
@@ -220,12 +235,56 @@ pub(crate) fn write_atomic_volatile(path: &Path, data: &[u8]) -> Result<()> {
     write_atomic_at(path, data, Sync::None)
 }
 
-/// [`write_atomic`] for a commit point (a branch ref): everything written
-/// before it — objects, snapshot records — is made durable first, then the
-/// file itself with a full flush.
-pub(crate) fn write_atomic_commit(path: &Path, data: &[u8]) -> Result<()> {
+/// [`write_atomic`] for a commit point (snapshot records, branch refs):
+/// everything written before it is made durable first. Every temp file is
+/// written and synced, one full flush covers them and everything written
+/// before, and only then are they renamed into place, in the order given. List a file
+/// after the files it refers to (snapshot records before branch refs): a
+/// crash between two renames then leaves the earlier files in place and
+/// the later ones as they were.
+pub(crate) fn write_atomic_commit_batch(files: &[(PathBuf, Vec<u8>)]) -> Result<()> {
+    let Some(last) = files.len().checked_sub(1) else {
+        return Ok(());
+    };
     sync_dirty_dirs();
-    write_atomic_at(path, data, Sync::Full)
+    let mut temps: Vec<PathBuf> = Vec::with_capacity(files.len());
+    let discard = |temps: &[PathBuf]| {
+        for tmp in temps {
+            let _ = fs::remove_file(tmp);
+        }
+    };
+    for (i, (path, data)) in files.iter().enumerate() {
+        // The flush of the last file is the one that makes the batch
+        // durable. Where the cheaper sync does nothing (Windows), every
+        // file is flushed.
+        let level = if i == last || !cfg!(unix) {
+            Sync::Full
+        } else {
+            Sync::Data
+        };
+        match write_temp_synced(path, data, level) {
+            Ok(tmp) => temps.push(tmp),
+            Err(e) => {
+                discard(&temps);
+                return Err(e.into());
+            }
+        }
+    }
+    for (i, ((path, _), tmp)) in files.iter().zip(&temps).enumerate() {
+        if let Err(e) = rename_with_retry(tmp, path) {
+            discard(&temps[i..]);
+            return Err(e.into());
+        }
+    }
+    let mut synced: HashSet<&Path> = HashSet::new();
+    for (path, _) in files {
+        if let Some(parent) = path.parent() {
+            if synced.insert(parent) {
+                sync_dir(parent);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_atomic_at(path: &Path, data: &[u8], level: Sync) -> Result<()> {
@@ -517,6 +576,88 @@ mod tests {
         // No temp files left behind.
         let names: Vec<_> = fs::read_dir(p.parent().unwrap()).unwrap().collect();
         assert_eq!(names.len(), 1);
+    }
+
+    fn temp_files(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut dirs = vec![dir.to_path_buf()];
+        while let Some(d) = dirs.pop() {
+            for entry in fs::read_dir(&d).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    dirs.push(entry.path());
+                } else if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn commit_batch_writes_every_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("snapshots/s1.json");
+        let main = dir.path().join("refs/branches/main");
+        let nested = dir.path().join("refs/branches/team/feature");
+        fs::create_dir_all(main.parent().unwrap()).unwrap();
+        fs::write(&main, b"old").unwrap();
+        // Objects written before the commit leave their directory marked.
+        mark_dirty_dir(&dir.path().join("objects/ab"));
+
+        write_atomic_commit_batch(&[
+            (record.clone(), b"{}".to_vec()),
+            (main.clone(), b"s1".to_vec()),
+            (nested.clone(), Vec::new()),
+        ])
+        .unwrap();
+        assert_eq!(fs::read(&record).unwrap(), b"{}");
+        assert_eq!(
+            fs::read(&main).unwrap(),
+            b"s1",
+            "an existing ref is replaced"
+        );
+        assert_eq!(fs::read(&nested).unwrap(), b"");
+        assert!(temp_files(dir.path()).is_empty());
+
+        // Nothing to commit is not an error (and touches nothing).
+        write_atomic_commit_batch(&[]).unwrap();
+    }
+
+    #[test]
+    fn commit_batch_failure_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("snapshots/s1.json");
+        let main = dir.path().join("refs/main");
+        fs::create_dir_all(main.parent().unwrap()).unwrap();
+        fs::write(&main, b"old").unwrap();
+
+        // The second file cannot be written (its parent is a file): nothing
+        // is renamed into place.
+        let blocked = main.join("child");
+        let err = write_atomic_commit_batch(&[
+            (record.clone(), b"{}".to_vec()),
+            (blocked, b"x".to_vec()),
+            (main.clone(), b"new".to_vec()),
+        ]);
+        assert!(err.is_err());
+        assert!(!record.exists());
+        assert_eq!(fs::read(&main).unwrap(), b"old");
+        assert!(temp_files(dir.path()).is_empty());
+
+        // A rename that fails (the target is a directory) stops the batch:
+        // files before it are in place, files after it are untouched.
+        let taken = dir.path().join("refs/taken");
+        fs::create_dir_all(taken.join("sub")).unwrap();
+        let err = write_atomic_commit_batch(&[
+            (record.clone(), b"{}".to_vec()),
+            (taken, b"x".to_vec()),
+            (main.clone(), b"new".to_vec()),
+        ]);
+        assert!(err.is_err());
+        assert_eq!(fs::read(&record).unwrap(), b"{}");
+        assert_eq!(fs::read(&main).unwrap(), b"old");
+        assert!(temp_files(dir.path()).is_empty());
     }
 
     #[test]

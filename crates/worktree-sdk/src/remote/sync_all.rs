@@ -220,6 +220,7 @@ pub async fn sync(
             remote,
             &mut session,
             FetchOptions::default(),
+            false,
         )
         .await
         .map(|(f, _)| f)

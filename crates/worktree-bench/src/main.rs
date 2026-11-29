@@ -3,7 +3,9 @@
 //! throughput (docs/ENGINEERING_PLAN.md §15.10, docs/performance.md).
 
 mod args;
+mod compare;
 mod edits; // pack-delta (§16.1)
+mod local;
 mod server;
 mod stats;
 mod workloads;
@@ -87,6 +89,11 @@ struct Report<'a> {
     changed: u32,
     policies: u32,
     results: &'a [Summary],
+    /// With --compare: the baseline report and each row against it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    baseline: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comparison: Option<&'a [compare::Comparison]>,
 }
 
 fn workload_name(w: Workload) -> &'static str {
@@ -95,51 +102,69 @@ fn workload_name(w: Workload) -> &'static str {
         Workload::Clone => "clone",
         Workload::Search => "search",
         Workload::Edits => "edits",
+        Workload::Local => "local",
     }
 }
 
 async fn run(args: &Args, tmp: &Path) -> Result<ExitCode, String> {
-    // 1. Server.
-    let mut started = None;
-    let url = match &args.server {
-        Some(url) => remote::normalize_server_url(url).map_err(|e| e.to_string())?,
-        None => {
-            let bin = server::locate(args.server_bin.as_deref())?;
-            let mut extra = args.server_args.clone();
-            if args.cpu_profile.is_some() && !extra.iter().any(|a| a.starts_with("--pprof")) {
-                extra.push("--pprof".into());
-            }
-            let s = server::Server::start(&bin, &tmp.join("server"), &extra)?;
-            if !args.json {
-                eprintln!(
-                    "started {} at {} (data {})",
-                    bin.display(),
-                    s.url,
-                    s.data_dir.display()
-                );
-            }
-            let url = s.url.clone();
-            started = Some(s);
-            url
-        }
+    // Read the baseline first: a bad path fails before anything runs.
+    let baseline = match &args.compare {
+        Some(path) => Some(compare::load_baseline(path)?),
+        None => None,
     };
 
-    // 2. Account.
-    let login = account(args, &url).await?;
-    if !args.json {
-        eprintln!("bench user {} (tenant {})", login.username, login.tenant);
-    }
-    if args.policies > 0 {
-        create_policies(&url, &login, args.policies).await?;
-    }
+    // 1. Server and account, unless only local workloads were asked for.
+    let mut started = None;
+    let needs_server = args.workload.0.iter().any(|w| w.needs_server());
+    let (url, login) = if needs_server {
+        let url = match &args.server {
+            Some(url) => remote::normalize_server_url(url).map_err(|e| e.to_string())?,
+            None => {
+                let bin = server::locate(args.server_bin.as_deref())?;
+                let mut extra = args.server_args.clone();
+                if args.cpu_profile.is_some() && !extra.iter().any(|a| a.starts_with("--pprof")) {
+                    extra.push("--pprof".into());
+                }
+                let s = server::Server::start(&bin, &tmp.join("server"), &extra)?;
+                if !args.json {
+                    eprintln!(
+                        "started {} at {} (data {})",
+                        bin.display(),
+                        s.url,
+                        s.data_dir.display()
+                    );
+                }
+                let url = s.url.clone();
+                started = Some(s);
+                url
+            }
+        };
+        let login = account(args, &url).await?;
+        if !args.json {
+            eprintln!("bench user {} (tenant {})", login.username, login.tenant);
+        }
+        if args.policies > 0 {
+            create_policies(&url, &login, args.policies).await?;
+        }
+        (url, Some(login))
+    } else {
+        if args.cpu_profile.is_some() {
+            return Err("--cpu-profile needs a workload that uses the server".into());
+        }
+        (String::new(), None)
+    };
+    let (tenant, token) = match &login {
+        Some(l) => (l.tenant.clone(), l.token.clone()),
+        None => (String::new(), String::new()),
+    };
 
     let run_id = format!("bench-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
     let work = tmp.join("work");
     std::fs::create_dir_all(&work).map_err(|e| format!("create {}: {e}", work.display()))?;
     let plan = Plan {
         server: url.clone(),
-        tenant: login.tenant.clone(),
-        token: login.token.clone(),
+        tenant,
+        token: token.clone(),
         work,
         run_id: run_id.clone(),
         concurrency: args.concurrency,
@@ -155,7 +180,7 @@ async fn run(args: &Args, tmp: &Path) -> Result<ExitCode, String> {
     let profile_token = match (&args.cpu_profile, &started) {
         (None, _) => None,
         (Some(_), Some(s)) => Some(admin_token(&url, &s.admin_user, &s.admin_password).await?),
-        (Some(_), None) => Some(login.token.clone()),
+        (Some(_), None) => Some(token.clone()),
     };
     let profile_phase = args.profile_workload.unwrap_or(args.workload.0[0]);
     let mut profile = None;
@@ -187,6 +212,7 @@ async fn run(args: &Args, tmp: &Path) -> Result<ExitCode, String> {
             Workload::Clone => workloads::clone(&plan, &seed).await,
             Workload::Search => workloads::search(&plan).await,
             Workload::Edits => edits::edits(&plan).await,
+            Workload::Local => local::local(&plan).await,
         };
         rows.extend(ops.iter().map(|op| op.samples.summarize(&op.name, op.wall)));
     }
@@ -200,6 +226,7 @@ async fn run(args: &Args, tmp: &Path) -> Result<ExitCode, String> {
     }
 
     // 5. Report.
+    let comparison = baseline.as_deref().map(|b| compare::compare(b, &rows));
     if args.json {
         let report = Report {
             server: &url,
@@ -212,6 +239,8 @@ async fn run(args: &Args, tmp: &Path) -> Result<ExitCode, String> {
             changed: args.changed,
             policies: args.policies,
             results: &rows,
+            baseline: args.compare.as_ref().map(|p| p.display().to_string()),
+            comparison: comparison.as_deref(),
         };
         println!(
             "{}",
@@ -228,6 +257,10 @@ async fn run(args: &Args, tmp: &Path) -> Result<ExitCode, String> {
             args.policies
         );
         print!("{}", stats::table(&rows));
+        if let (Some(path), Some(comparison)) = (&args.compare, &comparison) {
+            println!("\ncompared with {}\n", path.display());
+            print!("{}", compare::table(comparison));
+        }
     }
     let failed = rows.iter().any(|r| r.errors > 0);
     if failed {

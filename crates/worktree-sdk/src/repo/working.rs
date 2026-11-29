@@ -32,6 +32,14 @@ const RACY_WINDOW_NS: u64 = 2_000_000_000;
 /// calling thread (starting the worker pool costs more than it saves).
 const PARALLEL_MIN_FILES: usize = 64;
 
+/// The same for the `lstat` of every file found by a walk, which is a few
+/// microseconds per file.
+const PARALLEL_MIN_STATS: usize = 1024;
+
+/// And for parsing the stat cache next to the walk: about 200 bytes per
+/// file, so this is a tree of roughly a thousand files.
+const PARALLEL_MIN_INDEX_BYTES: u64 = 200 * 1024;
+
 /// Stat cache: lets `status` skip re-hashing files whose size and mtime are
 /// unchanged since they were last hashed.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -115,6 +123,36 @@ struct FoundFile {
     symlink: bool,
 }
 
+/// `lstat` every path found by a walk, on all cores for a large tree. The
+/// result keeps the order of `paths`; a file deleted since the walk saw it
+/// is left out.
+fn stat_found(paths: Vec<(String, PathBuf)>) -> Result<Vec<FoundFile>> {
+    let stat = |(path, abs): (String, PathBuf)| -> Result<Option<FoundFile>> {
+        // A link is never followed: it is recorded with its own metadata.
+        let Some(meta) = fsutil::symlink_meta(&abs)? else {
+            return Ok(None);
+        };
+        Ok(Some(FoundFile {
+            path,
+            size: meta.len(),
+            mtime_ns: fsutil::mtime_ns(&meta),
+            exec_bit: exec_bit(&meta),
+            symlink: meta.file_type().is_symlink(),
+            abs,
+        }))
+    };
+    let found: Vec<Result<Option<FoundFile>>> = if paths.len() >= PARALLEL_MIN_STATS {
+        paths.into_par_iter().with_min_len(128).map(stat).collect()
+    } else {
+        paths.into_iter().map(stat).collect()
+    };
+    let mut out = Vec::with_capacity(found.len());
+    for file in found {
+        out.extend(file?);
+    }
+    Ok(out)
+}
+
 /// What scanning a path that is (or is recorded as) a symlink found.
 enum LinkScan {
     /// A symlink with this target blob and target length.
@@ -171,10 +209,10 @@ impl Repository {
     /// Walk files under the root-relative directory `start` (""= root),
     /// applying ignore rules, skipping `skip_dirs` (root-relative) and, if
     /// `skip_marked`, any directory containing a `.wt-tree/` marker.
-    /// `visit` receives (root-relative path, absolute path, metadata).
-    /// Symbolic links are never followed: a link — to a file, to a
-    /// directory, or dangling — is visited as itself, with its own
-    /// (`symlink_metadata`) metadata, and nothing below it is walked.
+    /// `visit` receives (root-relative path, absolute path), in path order
+    /// within each directory. Symbolic links are never followed: a link —
+    /// to a file, to a directory, or dangling — is visited as itself, and
+    /// nothing below it is walked.
     /// With `skip_marked` (a tree scan), the shared files of the tree's own
     /// `<start>/.wt-tree/` are visited too (hardening §15.10).
     pub(crate) fn walk_files(
@@ -182,7 +220,7 @@ impl Repository {
         start: &str,
         skip_dirs: &[String],
         skip_marked: bool,
-        visit: &mut dyn FnMut(&str, &Path, &fs::Metadata) -> Result<()>,
+        visit: &mut dyn FnMut(&str, &Path) -> Result<()>,
     ) -> Result<()> {
         let mut stack = IgnoreStack::for_root(&self.root)?;
         if !start.is_empty() {
@@ -221,26 +259,29 @@ impl Repository {
         // hardening (§15.10): move legacy identity lines out of the shared
         // `.wt-tree/config.toml` before it is scanned.
         self.migrate_tree_marker(rec)?;
-        let old_index = self.load_index(&rec.name);
         let nested = self.nested_tree_paths(rec)?;
         // sparse (§15.4): files outside the sparse set are not scanned.
         let sparse = self.sparse_matcher(&rec.name)?;
-        let mut found = Vec::new();
-        self.walk_files(&rec.path, &nested, true, &mut |rel, abs, meta| {
-            let path = tree_relative(&rec.path, rel).to_string();
-            if sparse.as_ref().is_some_and(|s| !s.includes(&path)) {
-                return Ok(());
-            }
-            found.push(FoundFile {
-                path,
-                abs: abs.to_path_buf(),
-                size: meta.len(),
-                mtime_ns: fsutil::mtime_ns(meta),
-                exec_bit: exec_bit(meta),
-                symlink: meta.file_type().is_symlink(),
-            });
-            Ok(())
-        })?;
+        let walk = || -> Result<Vec<(String, PathBuf)>> {
+            let mut paths = Vec::new();
+            self.walk_files(&rec.path, &nested, true, &mut |rel, abs| {
+                let path = tree_relative(&rec.path, rel).to_string();
+                if sparse.as_ref().is_none_or(|s| s.includes(&path)) {
+                    paths.push((path, abs.to_path_buf()));
+                }
+                Ok(())
+            })?;
+            Ok(paths)
+        };
+        // A large stat cache is parsed while the directory walk runs.
+        let large_index = fs::metadata(self.index_path(&rec.name))
+            .is_ok_and(|m| m.len() >= PARALLEL_MIN_INDEX_BYTES);
+        let (old_index, paths) = if large_index {
+            rayon::join(|| self.load_index(&rec.name), walk)
+        } else {
+            (self.load_index(&rec.name), walk())
+        };
+        let found = stat_found(paths?)?;
 
         // Files are read, hashed, scanned and stored in parallel (each one is
         // independent and the store is safe for concurrent writers); the
@@ -392,10 +433,15 @@ impl Repository {
             .or(head_entry.map(|e| e.symlink))
             .unwrap_or(false);
         let expect_link = file.symlink || (cfg!(not(unix)) && recorded_link);
+        // When storing, a cached hash is only good if its object exists.
+        // The object of an entry that head already has is not looked up:
+        // the parent snapshot depends on it just the same.
         let cached = old_index
             .fresh(&file.path, file.size, file.mtime_ns, expect_link)
             .map(|e| (e.hash, e.chunked))
-            .filter(|(h, _)| !store || self.store.has(h));
+            .filter(|(h, _)| {
+                !store || head_entry.is_some_and(|e| e.hash == *h) || self.store.has(h)
+            });
         if expect_link {
             match self.scan_link(&file, cached.map(|(h, _)| h), store)? {
                 // `size` is the target's length: a cache hit needs the
@@ -753,6 +799,22 @@ fn tree_relative<'a>(tree_path: &str, rel: &'a str) -> &'a str {
     }
 }
 
+/// The entries of directory `abs` with their names, sorted by name (none
+/// if the directory is gone).
+fn sorted_entries(abs: &Path) -> Result<Vec<(std::ffi::OsString, fs::DirEntry)>> {
+    let read = match fs::read_dir(abs) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e.into()),
+    };
+    // Each name is fetched once (it is a copy), not once per comparison.
+    let mut entries = read
+        .map(|entry| entry.map(|e| (e.file_name(), e)))
+        .collect::<io::Result<Vec<_>>>()?;
+    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(entries)
+}
+
 struct Walker<'a> {
     root: &'a Path,
     skip_dirs: &'a [String],
@@ -767,7 +829,7 @@ impl Walker<'_> {
         &self,
         stack: &mut IgnoreStack,
         dir_rel: &str,
-        visit: &mut dyn FnMut(&str, &Path, &fs::Metadata) -> Result<()>,
+        visit: &mut dyn FnMut(&str, &Path) -> Result<()>,
     ) -> Result<()> {
         let abs = if dir_rel.is_empty() {
             self.root.to_path_buf()
@@ -785,17 +847,9 @@ impl Walker<'_> {
         stack: &mut IgnoreStack,
         dir_rel: &str,
         abs: &Path,
-        visit: &mut dyn FnMut(&str, &Path, &fs::Metadata) -> Result<()>,
+        visit: &mut dyn FnMut(&str, &Path) -> Result<()>,
     ) -> Result<()> {
-        let read = match fs::read_dir(abs) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut entries = read.collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let file_name = entry.file_name();
+        for (file_name, entry) in sorted_entries(abs)? {
             // Manifest paths are '/'-separated UTF-8; names that cannot be
             // represented portably are skipped rather than corrupting a
             // manifest.
@@ -850,13 +904,7 @@ impl Walker<'_> {
                 }
                 self.walk_dir(stack, &rel, visit)?;
             } else {
-                // `DirEntry::metadata` does not follow symlinks.
-                let meta = match entry.metadata() {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    Err(e) => return Err(e.into()),
-                };
-                visit(&rel, &path, &meta)?;
+                visit(&rel, &path)?;
             }
         }
         Ok(())
@@ -874,17 +922,9 @@ impl Walker<'_> {
         marker_rel: &str,
         sub: &str,
         abs: &Path,
-        visit: &mut dyn FnMut(&str, &Path, &fs::Metadata) -> Result<()>,
+        visit: &mut dyn FnMut(&str, &Path) -> Result<()>,
     ) -> Result<()> {
-        let read = match fs::read_dir(abs) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e.into()),
-        };
-        let mut entries = read.collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|e| e.file_name());
-        for entry in entries {
-            let file_name = entry.file_name();
+        for (file_name, entry) in sorted_entries(abs)? {
             let Some(name) = file_name.to_str().filter(|n| !n.contains('\\')) else {
                 continue;
             };
@@ -920,13 +960,13 @@ impl Walker<'_> {
                 );
                 continue;
             }
-            let meta = match fs::metadata(&path) {
-                Ok(m) if m.is_file() => m,
+            match fs::metadata(&path) {
+                Ok(m) if m.is_file() => {}
                 Ok(_) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e.into()),
-            };
-            visit(&format!("{marker_rel}/{child}"), &path, &meta)?;
+            }
+            visit(&format!("{marker_rel}/{child}"), &path)?;
         }
         Ok(())
     }
@@ -941,6 +981,77 @@ mod tests {
         assert_eq!(tree_relative("", "a/b"), "a/b");
         assert_eq!(tree_relative("sub", "sub/a"), "a");
         assert_eq!(tree_relative("sub", "subx/a"), "subx/a");
+    }
+
+    #[test]
+    fn stat_found_keeps_order_and_drops_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // Enough files for the parallel path, and a few that are gone.
+        let total = PARALLEL_MIN_STATS + 300;
+        let mut paths = Vec::new();
+        for i in 0..total {
+            let abs = dir.path().join(format!("f{i:05}"));
+            if i % 97 != 0 {
+                fs::write(&abs, vec![b'x'; i % 7]).unwrap();
+            }
+            paths.push((format!("f{i:05}"), abs));
+        }
+        for input in [paths.clone(), paths[..10].to_vec()] {
+            let expected: Vec<(String, u64)> = input
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i % 97 != 0)
+                .map(|(i, (path, _))| (path.clone(), (i % 7) as u64))
+                .collect();
+            let found: Vec<(String, u64)> = stat_found(input)
+                .unwrap()
+                .into_iter()
+                .map(|f| (f.path, f.size))
+                .collect();
+            assert_eq!(found, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stat_found_does_not_follow_links() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("target"), b"twelve bytes").unwrap();
+        std::os::unix::fs::symlink("target", dir.path().join("link")).unwrap();
+        std::os::unix::fs::symlink("nowhere", dir.path().join("dangling")).unwrap();
+        let found = stat_found(
+            ["link", "dangling", "target"]
+                .map(|n| (n.to_string(), dir.path().join(n)))
+                .to_vec(),
+        )
+        .unwrap();
+        let seen: Vec<(&str, bool, u64)> = found
+            .iter()
+            .map(|f| (f.path.as_str(), f.symlink, f.size))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("link", true, 6),
+                ("dangling", true, 7),
+                ("target", false, 12)
+            ]
+        );
+    }
+
+    #[test]
+    fn sorted_entries_are_in_name_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["b", "a.txt", "a", "Z", "a-1", "10", "9"] {
+            fs::write(dir.path().join(name), b"").unwrap();
+        }
+        let names: Vec<String> = sorted_entries(dir.path())
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["10", "9", "Z", "a", "a-1", "a.txt", "b"]);
+        assert!(sorted_entries(&dir.path().join("gone")).unwrap().is_empty());
     }
 
     #[test]

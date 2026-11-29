@@ -43,7 +43,8 @@ pub struct Args {
     pub server_args: Vec<String>,
 
     /// Comma-separated workloads to run, in this order: push, clone, search,
-    /// edits (pack-delta §16.1: small edits to a large tree).
+    /// edits (pack-delta §16.1: small edits to a large tree), local
+    /// (snapshot, status, diff, switch and log without a server).
     #[arg(long, value_name = "LIST", default_value = "push,clone,search", value_parser = parse_workloads)]
     pub workload: Workloads,
 
@@ -63,7 +64,8 @@ pub struct Args {
     #[arg(long, default_value = "4k", value_parser = parse_size)]
     pub file_size: u64,
 
-    /// Files rewritten by each push round after the first (0 = all).
+    /// Files rewritten by each push round after the first (0 = all; the
+    /// edits and local workloads change 10 files by default).
     #[arg(long, default_value_t = 0)]
     pub changed: u32,
 
@@ -79,6 +81,11 @@ pub struct Args {
     /// Print the report as JSON instead of a table.
     #[arg(long)]
     pub json: bool,
+
+    /// Compare with an earlier report written with --json: each row with
+    /// its p50 and ops/s before and after, and the change in percent.
+    #[arg(long, value_name = "BASELINE.json")]
+    pub compare: Option<PathBuf>,
 
     /// While the workloads run, capture a server CPU profile into FILE
     /// (needs a server with --pprof; started servers get it automatically
@@ -108,6 +115,15 @@ pub enum Workload {
     Search,
     /// pack-delta (§16.1): one large tree per worker, small edits per round.
     Edits,
+    /// Local operations on one tree per worker; needs no server.
+    Local,
+}
+
+impl Workload {
+    /// Whether the workload talks to a server.
+    pub fn needs_server(self) -> bool {
+        self != Workload::Local
+    }
 }
 
 impl FromStr for Workload {
@@ -119,8 +135,9 @@ impl FromStr for Workload {
             "clone" => Ok(Workload::Clone),
             "search" => Ok(Workload::Search),
             "edits" => Ok(Workload::Edits), // pack-delta (§16.1)
+            "local" => Ok(Workload::Local),
             other => Err(format!(
-                "unknown workload '{other}' (want push, clone, search or edits)"
+                "unknown workload '{other}' (want push, clone, search, edits or local)"
             )),
         }
     }
@@ -131,7 +148,7 @@ impl FromStr for Workload {
 pub struct Workloads(pub Vec<Workload>);
 
 /// Parse "push,clone,search" (any subset, any order, "all" = push, clone
-/// and search; `edits` must be named).
+/// and search; `edits` and `local` must be named).
 pub fn parse_workloads(s: &str) -> Result<Workloads, String> {
     let mut out = Vec::new();
     for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
@@ -200,6 +217,22 @@ mod tests {
         assert_eq!(a.changed, 0);
         assert_eq!(a.query, "benchneedle");
         assert!(!a.json && !a.keep);
+        assert_eq!(a.compare, None);
+    }
+
+    #[test]
+    fn local_workload_and_compare() {
+        let a = parse(&["--workload", "local", "--compare", "base.json"]).unwrap();
+        assert_eq!(a.workload, Workloads(vec![Workload::Local]));
+        assert_eq!(a.compare, Some(PathBuf::from("base.json")));
+        assert!(!Workload::Local.needs_server());
+        assert!(Workload::Push.needs_server() && Workload::Edits.needs_server());
+        // `local` is not part of "all".
+        assert!(!parse_workloads("all").unwrap().0.contains(&Workload::Local));
+        assert_eq!(
+            parse_workloads("local,push").unwrap(),
+            Workloads(vec![Workload::Local, Workload::Push])
+        );
     }
 
     #[test]

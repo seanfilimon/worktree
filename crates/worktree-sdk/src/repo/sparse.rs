@@ -458,7 +458,7 @@ impl Repository {
 
         // Every file on disk, regardless of the sparse set.
         let mut on_disk: HashMap<String, PathBuf> = HashMap::new();
-        self.walk_files(&rec.path, &nested, true, &mut |rel, abs, _| {
+        self.walk_files(&rec.path, &nested, true, &mut |rel, abs| {
             on_disk.insert(
                 strip_tree_prefix(&rec.path, rel).to_string(),
                 abs.to_path_buf(),

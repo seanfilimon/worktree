@@ -58,8 +58,11 @@ A crash or power loss never leaves a branch pointing at data that did not reach 
   directories are synced together before a branch ref moves.
 - Snapshot records, refs, tags and configuration are synced before they are renamed into place,
   and their directory entry after.
-- Moving a branch ref is the commit point: it is written with a full flush of the drive's write
-  cache (`F_FULLFSYNC` on macOS), which also covers the cheaper syncs before it.
+- A commit point is what makes new history reachable: a branch ref that gets a tip, together with
+  the record of the snapshot just created for it, or the snapshot records of a fetch. Its files are
+  written under temporary names, one full flush of the drive's write cache (`F_FULLFSYNC` on
+  macOS) covers them and the cheaper syncs before them, and only then are they renamed into
+  place, records before refs. A snapshot, a merge, a fetch and a clone each have one.
 - The stat cache (`index.json`) and files checked out into the working directory are not synced:
   the first is rebuilt when missing, the second is what any editor would have left.
 

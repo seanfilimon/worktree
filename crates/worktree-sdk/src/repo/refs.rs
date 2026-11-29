@@ -1,6 +1,6 @@
 //! Branches, remote-tracking refs and tags.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{fsutil, names, Repository};
 use crate::error::{Result, SdkError};
-use crate::model::{BranchInfo, ReflogEntry, SnapshotId, SwitchOptions, TagInfo};
+use crate::model::{BranchInfo, ReflogEntry, Snapshot, SnapshotId, SwitchOptions, TagInfo};
 
 /// Remote whose tracking refs populate [`BranchInfo::upstream_tip`].
 const UPSTREAM_REMOTE: &str = "origin";
@@ -484,22 +484,102 @@ impl Repository {
 
     /// Write a branch ref (creating the branch and its metadata if needed).
     pub(crate) fn write_tip(&self, tree: &str, branch: &str, tip: Option<&str>) -> Result<()> {
-        let path = self.branch_ref_path(tree, branch)?;
-        if !path.is_file() {
-            self.check_ref_layout(&self.branches_dir(tree), branch)?;
+        self.write_tips(tree, &[(branch, tip)], Vec::new())
+    }
+
+    /// Store the record of a snapshot just created and move `branch` to
+    /// it, as one commit point.
+    pub(crate) fn commit_snapshot(
+        &self,
+        tree: &str,
+        branch: &str,
+        snapshot: &Snapshot,
+    ) -> Result<()> {
+        let record = self.snapshot_record_file(snapshot)?;
+        self.write_tips(
+            tree,
+            &[(branch, Some(&snapshot.id))],
+            record.into_iter().collect(),
+        )
+    }
+
+    /// Store the records of `snapshots` (those not stored yet) and point
+    /// the branches in `tips` at their new tips, as one commit point.
+    /// `SnapshotNotFound` if a tip is neither stored nor in `snapshots`.
+    pub(crate) fn commit_history(
+        &self,
+        tree: &str,
+        snapshots: &[Snapshot],
+        tips: &[(&str, Option<&str>)],
+    ) -> Result<()> {
+        let mut files = Vec::with_capacity(snapshots.len() + tips.len());
+        let mut fresh = HashSet::new();
+        for snapshot in snapshots {
+            if !fresh.insert(snapshot.id.as_str()) {
+                continue;
+            }
+            if let Some(file) = self.snapshot_record_file(snapshot)? {
+                files.push(file);
+            }
         }
-        // The commit point: objects and snapshot records written so far are
-        // made durable before the ref that makes them reachable.
-        fsutil::write_atomic_commit(&path, tip.unwrap_or("").as_bytes())?;
+        if tips.is_empty() {
+            return fsutil::write_atomic_commit_batch(&files);
+        }
+        let _lock = self.lock_tree(tree)?;
+        for (_, tip) in tips {
+            if let Some(id) = tip {
+                if !fresh.contains(id) && !self.has_snapshot(id) {
+                    return Err(SdkError::SnapshotNotFound(id.to_string()));
+                }
+            }
+        }
+        self.write_tips(tree, tips, files)
+    }
+
+    /// Write branch refs (creating branches and their metadata as needed)
+    /// as one commit point. `files` are written in the same commit and
+    /// renamed into place before the refs: what the new tips refer to.
+    fn write_tips(
+        &self,
+        tree: &str,
+        tips: &[(&str, Option<&str>)],
+        mut files: Vec<(PathBuf, Vec<u8>)>,
+    ) -> Result<()> {
+        // A ref without a tip refers to nothing and an empty file is its
+        // whole content, so it needs neither the data written so far nor
+        // itself flushed: after a crash the branch is as it was or empty.
+        let commit = !files.is_empty() || tips.iter().any(|(_, tip)| tip.is_some());
+        for (branch, tip) in tips {
+            let path = self.branch_ref_path(tree, branch)?;
+            if !path.is_file() {
+                self.check_ref_layout(&self.branches_dir(tree), branch)?;
+            }
+            files.push((path, tip.unwrap_or("").as_bytes().to_vec()));
+        }
+        if commit {
+            // The commit point: objects and snapshot records written so far
+            // are made durable before the refs that make them reachable.
+            fsutil::write_atomic_commit_batch(&files)?;
+        } else {
+            for (path, data) in &files {
+                fsutil::write_atomic(path, data)?;
+            }
+        }
         let mut meta = self.branch_meta(tree)?;
-        if !meta.contains_key(branch) {
-            meta.insert(
-                branch.to_string(),
-                BranchMeta {
-                    created_at: Utc::now(),
-                    archived: false,
-                },
-            );
+        let mut created = false;
+        for (branch, _) in tips {
+            if !meta.contains_key(*branch) {
+                meta.insert(
+                    branch.to_string(),
+                    BranchMeta {
+                        created_at: Utc::now(),
+                        archived: false,
+                    },
+                );
+                created = true;
+            }
+        }
+        if created {
             fsutil::write_json(&self.branch_meta_path(tree), &meta)?;
         }
         Ok(())
@@ -715,4 +795,105 @@ fn list_ref_files(dir: &Path, suffix: &str) -> Result<Vec<String>> {
     }
     out.sort();
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{InitOptions, Manifest};
+
+    fn init() -> (tempfile::TempDir, Repository, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Repository::init(dir.path(), InitOptions::default()).unwrap();
+        let tree = repo.root_tree().unwrap().name;
+        (dir, repo, tree)
+    }
+
+    /// A snapshot record that is not stored yet.
+    fn record(repo: &Repository, id: &str, parents: &[&str]) -> Snapshot {
+        Snapshot {
+            id: id.to_string(),
+            tree_id: "tree".into(),
+            branch: "main".into(),
+            parents: parents.iter().map(|p| p.to_string()).collect(),
+            manifest: repo.write_manifest(&Manifest::default()).unwrap(),
+            author: "test".into(),
+            message: id.to_string(),
+            created_at: Utc::now(),
+            auto_generated: false,
+            dependencies: Vec::new(),
+            reverts: None,
+            signature: None,
+        }
+    }
+
+    #[test]
+    fn commit_history_stores_records_and_moves_branches() {
+        let (_dir, repo, tree) = init();
+        let (s1, s2) = (record(&repo, "s1", &[]), record(&repo, "s2", &["s1"]));
+        repo.commit_history(
+            &tree,
+            &[s1.clone(), s2.clone(), s1.clone()],
+            &[
+                ("main", Some("s2")),
+                ("team/feature", Some("s1")),
+                ("blank", None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(repo.get_snapshot("s1").unwrap(), s1);
+        assert_eq!(repo.get_snapshot("s2").unwrap(), s2);
+        assert_eq!(repo.read_tip(&tree, "main").unwrap().as_deref(), Some("s2"));
+        assert_eq!(
+            repo.read_tip(&tree, "team/feature").unwrap().as_deref(),
+            Some("s1")
+        );
+        assert_eq!(repo.read_tip(&tree, "blank").unwrap(), None);
+        // New branches are listed (their metadata was written once).
+        let names: Vec<String> = repo
+            .branches(&tree, false)
+            .unwrap()
+            .into_iter()
+            .map(|b| b.name)
+            .collect();
+        assert_eq!(names, ["blank", "main", "team/feature"]);
+
+        // Records alone (a fetch), and records that are already stored.
+        let s3 = record(&repo, "s3", &["s2"]);
+        repo.commit_history(&tree, &[s3.clone(), s1], &[]).unwrap();
+        assert!(repo.has_snapshot("s3"));
+        assert_eq!(repo.read_tip(&tree, "main").unwrap().as_deref(), Some("s2"));
+        repo.commit_history(&tree, &[], &[]).unwrap();
+    }
+
+    #[test]
+    fn commit_history_refuses_a_tip_without_a_record() {
+        let (_dir, repo, tree) = init();
+        let s1 = record(&repo, "s1", &[]);
+        let err = repo
+            .commit_history(
+                &tree,
+                std::slice::from_ref(&s1),
+                &[("main", Some("s1")), ("other", Some("missing"))],
+            )
+            .unwrap_err();
+        assert!(matches!(err, SdkError::SnapshotNotFound(id) if id == "missing"));
+        // Nothing of the commit was written.
+        assert!(!repo.has_snapshot("s1"));
+        assert_eq!(repo.read_tip(&tree, "main").unwrap(), None);
+        assert!(!repo.branch_exists(&tree, "other"));
+    }
+
+    #[test]
+    fn commit_snapshot_writes_the_record_with_the_ref() {
+        let (_dir, repo, tree) = init();
+        let s1 = record(&repo, "s1", &[]);
+        repo.commit_snapshot(&tree, "main", &s1).unwrap();
+        assert_eq!(repo.get_snapshot("s1").unwrap(), s1);
+        assert_eq!(repo.read_tip(&tree, "main").unwrap().as_deref(), Some("s1"));
+        // An empty tip needs no commit point; the branch becomes empty.
+        repo.write_tip(&tree, "main", None).unwrap();
+        assert_eq!(repo.read_tip(&tree, "main").unwrap(), None);
+        assert!(repo.has_snapshot("s1"));
+    }
 }

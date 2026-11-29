@@ -176,6 +176,18 @@ impl Repository {
 
     /// Persist a snapshot record (idempotent). Does not move any ref.
     pub fn write_snapshot(&self, snapshot: &Snapshot) -> Result<()> {
+        match self.snapshot_record_file(snapshot)? {
+            Some((path, data)) => fsutil::write_atomic(&path, &data),
+            None => Ok(()),
+        }
+    }
+
+    /// Path and content of the record of `snapshot`; `None` if it is
+    /// already stored.
+    pub(crate) fn snapshot_record_file(
+        &self,
+        snapshot: &Snapshot,
+    ) -> Result<Option<(PathBuf, Vec<u8>)>> {
         if !is_valid_id(&snapshot.id) {
             return Err(SdkError::InvalidArgument(format!(
                 "invalid snapshot id {:?}",
@@ -184,9 +196,11 @@ impl Repository {
         }
         let path = self.snapshot_path(&snapshot.id);
         if path.is_file() {
-            return Ok(());
+            return Ok(None);
         }
-        fsutil::write_json(&path, snapshot)
+        let mut data = serde_json::to_vec_pretty(snapshot)?;
+        data.push(b'\n');
+        Ok(Some((path, data)))
     }
 
     /// All snapshots reachable from `tip`, parents before children.

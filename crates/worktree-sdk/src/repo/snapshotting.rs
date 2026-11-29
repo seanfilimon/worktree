@@ -161,8 +161,7 @@ impl Repository {
         };
         // signing (§13.6): `opts.sign` forces a signature (`wt snapshot --sign`).
         crate::signing::sign_snapshot_with(self, &mut snapshot, opts.sign)?;
-        self.write_snapshot(&snapshot)?;
-        self.write_tip(tree, &branch, Some(&snapshot.id))?;
+        self.commit_snapshot(tree, &branch, &snapshot)?;
         self.save_index(tree, &working.index)?;
         if matches!(kind, CommitKind::MergeCompletion(_)) {
             self.clear_merge_state(tree)?;

@@ -388,7 +388,7 @@ impl Repository {
             }
         }
         let mut files = Vec::new();
-        self.walk_files("", &[], false, &mut |rel, _, _| {
+        self.walk_files("", &[], false, &mut |rel, _| {
             let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
             if name == IGNORE_FILE_NAME {
                 files.push(dir.to_string());
