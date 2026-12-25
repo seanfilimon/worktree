@@ -555,8 +555,9 @@ impl KeyStore {
     /// Generate a new random key. `InvalidArgument` if `name` is taken and
     /// not `force`.
     pub fn generate(&self, name: &str, force: bool) -> Result<KeyInfo> {
-        let secret = SigningKey::generate(&mut rand_core::OsRng);
-        self.import_seed(name, &secret.to_bytes(), force)
+        let mut seed = [0u8; 32];
+        getrandom::fill(&mut seed).map_err(std::io::Error::from)?;
+        self.import_seed(name, &seed, force)
     }
 
     /// Store a key from a known seed (tests, imports).

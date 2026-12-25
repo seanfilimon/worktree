@@ -25,8 +25,8 @@ ignore = "0.4"
 zstd = { version = "0.13", default-features = false }
 
 # --- signing (ENGINEERING_PLAN §13.6): Ed25519 snapshot signatures ---
-ed25519-dalek = { version = "=2.2.0", features = ["rand_core"] }
-rand_core = { version = "0.6.4", features = ["getrandom"] }
+ed25519-dalek = "3.0.0"
+getrandom = { version = "0.4", features = ["std"] }
 sha2 = "0.10.9"
 base64 = "0.22.1"
 
